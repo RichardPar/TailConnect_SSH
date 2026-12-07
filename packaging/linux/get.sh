@@ -168,9 +168,13 @@ if [ "$role" = hub ]; then
 fi
 
 # A client.
-joined=no
-[ -f /var/lib/tailconnect-ssh/state.json ] && joined=yes
 $SUDO "$pkg/packaging/linux/install.sh" client
+# Only root can read tcd's state folder, so look with sudo.
+joined=no
+$SUDO test -f /var/lib/tailconnect-ssh/state.json && joined=yes
+# tcd starts a moment after the install; wait for its socket.
+i=0
+while [ ! -S /run/tailconnect-ssh/tcd.sock ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
 
 if [ $joined = yes ] && [ -z "${TC_AUTHKEY+x}" ] && [ -z "${TC_SERVER+x}" ]; then
     if ! yes_no "This machine has joined a network already. Join again (another hub or a new key)?" n; then
@@ -191,9 +195,6 @@ ask TC_EXIT_NODE "Exit node to send internet traffic through (empty for none)" "
 set -- up --server "$TC_SERVER" --authkey "$TC_AUTHKEY"
 [ -n "$TC_TLS_FINGERPRINT" ] && set -- "$@" --tls-fingerprint "$TC_TLS_FINGERPRINT"
 [ -n "$TC_EXIT_NODE" ] && set -- "$@" --exit-node "$TC_EXIT_NODE"
-# tcd starts a moment after the install; wait for its socket.
-i=0
-while [ ! -S /run/tailconnect-ssh/tcd.sock ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
 $SUDO /usr/local/bin/tcs "$@"
 say ""
 /usr/local/bin/tcs status 2>/dev/null || $SUDO /usr/local/bin/tcs status || true
