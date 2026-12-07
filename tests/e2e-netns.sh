@@ -302,6 +302,10 @@ pass "joined: alpha=$A bravo=$B (richard), charlie=$C (alice, with the portal's 
 for m in "$A" "$B" "$C"; do [[ $m == "$NETPFX"* ]] || fail "address $m isn't in the tailnet $TAILNET"; done
 on bravo ip -4 route | grep -q "^$TAILNET dev tc-bravo" || { on bravo ip -4 route; fail "bravo doesn't route $TAILNET into its tunnel"; }
 pass "addresses and routes in the tailnet $TAILNET (MagicDNS at $DNSIP)"
+VER=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
+grep -q "alpha.richard ($A) online from .*, tcd $VER" "$W/hub.log" || fail "the hub didn't log alpha's tcd $VER"
+ctl nodes list | grep "alpha.richard" | grep -q " $VER " || { ctl nodes list; fail "nodes list doesn't show alpha's tcd $VER"; }
+pass "the hub records each machine's tcd version ($VER)"
 ONLINE=$(apic GET /api/machines | python3 -c "import json,sys; print(sorted(m['name']+'.'+m['account'] for m in json.load(sys.stdin) if m['online']))")
 [[ $ONLINE == "['alpha.richard', 'bravo.richard', 'charlie.alice']" ]] || fail "portal's online machines: $ONLINE"
 

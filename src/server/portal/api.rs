@@ -439,6 +439,7 @@ async fn machines(State(p): P, me: Me) -> ApiResult {
                 "approved": n.approved,
                 "ephemeral": n.ephemeral,
                 "hostname": n.hostname,
+                "version": n.version,
                 "online": online.contains(&n.ip),
                 "traffic": traffic.get(&n.ip).map(|r| {
                     let (rx, tx, rr, tr) = r.peers.values().fold((0u64, 0u64, 0f64, 0f64), |a, v| {

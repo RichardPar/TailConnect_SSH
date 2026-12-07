@@ -172,6 +172,9 @@ pub struct NodeRow {
     pub approved: bool,
     /// Removed automatically after being offline for a while.
     pub ephemeral: bool,
+    /// The `tcd` release it last connected with (`<0.5.0` for any older
+    /// one); `None`: it hasn't connected since the hub recorded versions.
+    pub version: Option<String>,
 }
 
 impl NodeRow {
@@ -384,6 +387,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Columns added without a new schema version, so that an older hub can
+/// still open the database (it refuses one marked newer than it knows):
+/// every query names its columns, so older hubs ignore these.
+/// * `nodes.version`: the `tcd` release a machine last connected with.
+fn add_columns(conn: &Connection) -> Result<()> {
+    let has = |table: &str, col: &str| -> Result<bool> {
+        let mut st = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?;
+        Ok(st.exists([col])?)
+    };
+    if !has("nodes", "version")? {
+        conn.execute_batch("ALTER TABLE nodes ADD COLUMN version TEXT")?;
+    }
+    Ok(())
+}
+
 /// The most tags a machine may have.
 pub const MAX_TAGS: usize = 16;
 
@@ -416,7 +434,7 @@ fn split_tags(s: &str) -> Vec<String> {
 
 const NODE_SELECT: &str =
     "SELECT n.id, n.account_id, a.name, n.name, n.ip, n.key, n.hostname, n.tags, n.created, n.last_seen, n.exit_node,
-            n.expires, n.approved, n.ephemeral
+            n.expires, n.approved, n.ephemeral, n.version
      FROM nodes n JOIN accounts a ON a.id = n.account_id";
 
 fn row_to_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
@@ -437,6 +455,7 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
         expires: r.get(11)?,
         approved: r.get(12)?,
         ephemeral: r.get(13)?,
+        version: r.get(14)?,
     })
 }
 
@@ -490,6 +509,7 @@ impl Db {
         migrate(&mut conn)?;
         // For the opening request's auth-key lookup.
         conn.execute_batch("CREATE INDEX IF NOT EXISTS authkeys_prefix ON authkeys(prefix)")?;
+        add_columns(&conn)?;
         Ok(Db {
             conn,
             tailnet: crate::Tailnet::DEFAULT,
@@ -503,6 +523,7 @@ impl Db {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         migrate(&mut conn).unwrap();
+        add_columns(&conn).unwrap();
         Db {
             conn,
             tailnet: crate::Tailnet::DEFAULT,
@@ -862,6 +883,13 @@ impl Db {
             "UPDATE accounts SET require_approval = ?1 WHERE id = ?2",
             params![on, a.id],
         )?;
+        Ok(())
+    }
+
+    /// Record the `tcd` release the machine with `key` connected with.
+    pub fn set_version(&self, key: &str, version: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE nodes SET version = ?1 WHERE key = ?2", params![version, key])?;
         Ok(())
     }
 
@@ -1587,6 +1615,21 @@ mod tests {
             db.register("ssh-ed25519 A", "a", &k).unwrap().ip,
             Ipv4Addr::new(100, 96, 0, 1)
         );
+    }
+
+    #[test]
+    fn tcd_versions_are_recorded() {
+        let mut db = db_with(&["r"]);
+        let k = db.create_authkey("r", true, None).unwrap();
+        let n = db.register("ssh-ed25519 A", "a", &k).unwrap();
+        assert_eq!(n.version, None);
+        db.set_version("ssh-ed25519 A", "0.5.1").unwrap();
+        assert_eq!(db.node(n.id).unwrap().version.as_deref(), Some("0.5.1"));
+        // A database from before the column: it's added, and adding twice is fine.
+        db.conn.execute_batch("ALTER TABLE nodes DROP COLUMN version").unwrap();
+        add_columns(&db.conn).unwrap();
+        add_columns(&db.conn).unwrap();
+        assert_eq!(db.node(n.id).unwrap().version, None);
     }
 
     #[test]

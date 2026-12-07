@@ -560,6 +560,7 @@ impl Daemon {
             auth_key: auth_key.clone(),
             endpoints: endpoints.clone(),
             listen_port: port,
+            release: Some(env!("CARGO_PKG_VERSION").to_string()),
         };
         tx.send(Frame::control(&hello))
             .await

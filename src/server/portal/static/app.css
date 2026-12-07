@@ -220,3 +220,4 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 0.5rem; margin-
 }
 #toast.show { opacity: 1; }
 #toast.bad { background: var(--bad); color: #fff; }
+.nowrap { white-space: nowrap; }

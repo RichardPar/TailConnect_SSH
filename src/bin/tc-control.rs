@@ -563,8 +563,8 @@ fn admin(dir: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Nodes(c) => match c {
             NodesCmd::List { account } => {
                 println!(
-                    "{:<4} {:<28} {:<15} {:<16} {:<5} {:<20} {:<10} KEY",
-                    "ID", "NAME", "IP", "TAGS", "EXIT", "KEY EXPIRY", "LAST SEEN"
+                    "{:<4} {:<28} {:<15} {:<16} {:<5} {:<20} {:<10} {:<8} KEY",
+                    "ID", "NAME", "IP", "TAGS", "EXIT", "KEY EXPIRY", "LAST SEEN", "VERSION"
                 );
                 for n in db.nodes()? {
                     if account.as_ref().is_some_and(|a| *a != n.account) {
@@ -589,14 +589,15 @@ fn admin(dir: &Path, cmd: Cmd) -> Result<()> {
                         expiry
                     };
                     println!(
-                        "{:<4} {:<28} {:<15} {:<16} {:<5} {:<20} {:<10} {key}…",
+                        "{:<4} {:<28} {:<15} {:<16} {:<5} {:<20} {:<10} {:<8} {key}…",
                         n.id,
                         format!("{}.{}", n.name, n.account),
                         n.ip,
                         tags,
                         if n.exit_node { "yes" } else { "-" },
                         expiry,
-                        fmt_time(n.last_seen)
+                        fmt_time(n.last_seen),
+                        n.version.as_deref().unwrap_or("-")
                     );
                 }
             }

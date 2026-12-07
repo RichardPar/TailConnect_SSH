@@ -287,12 +287,14 @@ async fn tenants_see_only_their_own_account() {
         let ka = db.create_authkey("alice", true, None).unwrap();
         let r = db.register("ssh-ed25519 R", "web", &kr).unwrap();
         let a = db.register("ssh-ed25519 A", "laptop", &ka).unwrap();
+        db.set_version("ssh-ed25519 A", "0.5.1").unwrap();
         (r.id, a.id)
     });
     let ca = t.login("alice").await;
     let ms = t.get("/api/machines", &ca).await.body;
     assert_eq!(ms.as_array().unwrap().len(), 1);
     assert_eq!(ms[0]["fqdn"], "laptop.alice.tc.internal");
+    assert_eq!(ms[0]["version"], "0.5.1");
     // richard's machine looks like it doesn't exist.
     let r = t
         .post(&format!("/api/machines/{rich_m}/rename"), json!({"name": "x"}), &ca)

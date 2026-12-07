@@ -197,6 +197,24 @@ function expiryDialog(m) {
   d.showModal();
 }
 
+// "0.5.1" → [0, 5, 1]; anything else (such as "<0.5.0") → null.
+function versionParts(v) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v || "");
+  return m ? m.slice(1).map(Number) : null;
+}
+
+// The tcd release a machine last connected with, flagged when older than the hub.
+function versionCell(m) {
+  if (!m.version) return el("td", { class: "sub", title: "Not connected since the hub started recording versions" }, "—");
+  const hub = versionParts(state.info && state.info.version);
+  const mine = versionParts(m.version);
+  const old = m.version.startsWith("<") ||
+    (hub && mine && (mine[0] - hub[0] || mine[1] - hub[1] || mine[2] - hub[2]) < 0);
+  return el("td", { class: "mono nowrap" }, old
+    ? badge(m.version.startsWith("<") ? "before " + m.version.slice(1) : m.version, "warn")
+    : m.version, old ? el("div", { class: "sub" }, "update available") : null);
+}
+
 function badge(text, kind) {
   return el("span", { class: "badge " + (kind || "") }, text);
 }
@@ -474,6 +492,7 @@ async function machinesTab() {
     ops ? el("td", {}, m.account) : null,
     el("td", { class: "mono" }, m.ip),
     el("td", {}, m.hostname),
+    versionCell(m),
     el("td", {}, m.online ? "now" : ago(m.last_seen)),
     trafficCell(m),
     el("td", { class: "actions" },
@@ -497,7 +516,7 @@ async function machinesTab() {
       el("button", { class: "danger", onclick: async () => {
         if (await confirmDo("Remove " + m.name + "? It needs a new auth key to join again.")) act(() => api("DELETE", "/machines/" + m.id), "Removed");
       } }, "Remove"))));
-  return [cards, table(["", "Name", ops ? "Account" : null, "Address", "Hostname", "Last seen", "Traffic", ""].filter((h) => h !== null), rows, "No machines yet: create an auth key and join one.")];
+  return [cards, table(["", "Name", ops ? "Account" : null, "Address", "Hostname", "Version", "Last seen", "Traffic", ""].filter((h) => h !== null), rows, "No machines yet: create an auth key and join one.")];
 }
 
 // ---------- auth keys ----------

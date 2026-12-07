@@ -638,13 +638,14 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
         .await
         .map_err(|_| anyhow!("no hello"))??
         .ok_or_else(|| anyhow!("closed before hello"))?;
-    let (hostname, auth_key, endpoints, listen_port) = match serde_json::from_slice(&hello.payload) {
+    let (hostname, auth_key, endpoints, listen_port, release) = match serde_json::from_slice(&hello.payload) {
         Ok(ClientMsg::Hello {
             version,
             hostname,
             auth_key,
             endpoints,
             listen_port,
+            release,
         }) if hello.kind == frame::CONTROL => {
             let tailnet = crate::tailnet();
             let too_old = if version < crate::MIN_PROTOCOL_VERSION {
@@ -666,7 +667,13 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
                 close().await;
                 bail!("client protocol version {version} too old");
             }
-            (hostname, auth_key, endpoints, listen_port)
+            (
+                hostname,
+                auth_key,
+                endpoints,
+                listen_port,
+                release_of(release.as_deref(), version),
+            )
         }
         _ => bail!("expected hello"),
     };
@@ -747,7 +754,10 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
         );
     }
     let label = format!("{}.{}", node.name, node.account);
-    info!("{label} ({ip}) online from {peer}");
+    info!("{label} ({ip}) online from {peer}, tcd {release}");
+    if let Err(e) = hub.db.lock().unwrap().set_version(&key, &release) {
+        warn!("recording {label}'s version: {e:#}");
+    }
 
     let mut version = hub.map_version.subscribe();
     // The first map goes out from the loop below, triggered by this bump.
@@ -849,6 +859,22 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
     Ok(())
 }
 
+/// The `tcd` release a machine runs, as the portal shows it: what it says
+/// (0.5.1 and later), else what its protocol version means (0.5.0 is the
+/// only release with version 4 that doesn't say).
+fn release_of(release: Option<&str>, protocol: u32) -> String {
+    match release.map(str::trim).filter(|r| !r.is_empty()) {
+        // A version number, not whatever a client cares to send.
+        Some(r) => r
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+            .take(32)
+            .collect(),
+        None if protocol >= 4 => "0.5.0".into(),
+        None => "<0.5.0".into(),
+    }
+}
+
 /// Add the address we see the machine coming from, with its listen port,
 /// to the endpoints it reported, and drop anything unusable.
 fn with_observed(mut eps: Vec<SocketAddr>, observed: IpAddr, port: u16) -> Vec<SocketAddr> {
@@ -874,6 +900,17 @@ fn with_observed(mut eps: Vec<SocketAddr>, observed: IpAddr, port: u16) -> Vec<S
 mod tests {
     use super::*;
     use crate::proto::PeerTraffic;
+
+    #[test]
+    fn releases_reported_or_inferred() {
+        assert_eq!(release_of(Some("0.5.1"), 4), "0.5.1");
+        assert_eq!(release_of(Some(" 0.6.0-rc1 "), 4), "0.6.0-rc1");
+        assert_eq!(release_of(Some("1.0<script>"), 4), "1.0script");
+        assert_eq!(release_of(Some(&"9".repeat(100)), 4).len(), 32);
+        assert_eq!(release_of(Some(""), 4), "0.5.0");
+        assert_eq!(release_of(None, 4), "0.5.0");
+        assert_eq!(release_of(None, 3), "<0.5.0");
+    }
 
     fn hub() -> Hub {
         Hub {

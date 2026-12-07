@@ -70,6 +70,10 @@ pub enum ClientMsg {
         /// it sees the machine connecting from, with this port.
         #[serde(default)]
         listen_port: u16,
+        /// The `tcd` release, such as `0.5.1` (shown in the portal). Not
+        /// sent before 0.5.1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<String>,
     },
     /// The machine's direct endpoints changed.
     Endpoints {
