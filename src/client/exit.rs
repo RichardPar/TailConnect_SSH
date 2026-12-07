@@ -18,7 +18,7 @@
 //! |---|---|
 //! | `5270: fwmark 0x7443 lookup main` | tcd's own connections (to the hub and peers) use the real network |
 //! | `5271: lookup main suppress_prefixlength 0` | every route of the main table except its default: the LAN, the tunnel |
-//! | `5272: lookup 7443` | table 7443: the default routes into the tunnel |
+//! | `5272: not fwmark 0x7443 lookup 7443` | table 7443: the default routes into the tunnel, except for tcd's own connections |
 //!
 //! **Exit interface** (`tcd --exit-interface tun0`): the traffic forwarded
 //! for others leaves through that interface (a commercial VPN, say) instead
@@ -155,7 +155,7 @@ fn forward_rules(tun: &str) -> [Vec<&str>; 2] {
 /// the filter. (iptables' nat POSTROUTING can't match the incoming
 /// interface, so this matches the tailnet's source addresses.)
 fn iptables_nat(tun: &str, added: &mut Vec<IptRule>) -> Result<()> {
-    let v4 = format!("{}/{}", crate::TAILNET_NET, crate::TAILNET_PREFIX);
+    let v4 = crate::tailnet().to_string();
     let v6 = format!("{}/{}", crate::TAILNET6, crate::TAILNET6_PREFIX);
     for (cmd, src) in [("iptables", v4.as_str()), ("ip6tables", v6.as_str())] {
         let r = ipt_add(
@@ -486,7 +486,12 @@ pub fn route_via(tun: &str, v6: bool, _keep: &[IpAddr]) -> Result<()> {
             "pref",
             "5271",
         ])?;
-        run(&["ip", f, "rule", "add", "lookup", &table, "pref", "5272"])?;
+        // Not for tcd's own connections: one main can't route (a peer's
+        // address on a network this machine isn't on) fails, rather than
+        // falling through into the tunnel and running inside it.
+        run(&[
+            "ip", f, "rule", "add", "not", "fwmark", &mark, "lookup", &table, "pref", "5272",
+        ])?;
     }
     Ok(())
 }

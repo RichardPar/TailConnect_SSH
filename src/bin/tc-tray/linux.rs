@@ -323,12 +323,14 @@ pub async fn main() {
         action_error: None,
         tx: tx.clone(),
     })
+    // Started at login, this may run before the panel does: wait for it.
+    .assume_sni_available(true)
     .spawn()
     .await
     {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("tcs-tray: can't show a panel icon ({e}); is a StatusNotifierItem panel running?");
+            eprintln!("tcs-tray: can't show a panel icon ({e})");
             std::process::exit(1);
         }
     };

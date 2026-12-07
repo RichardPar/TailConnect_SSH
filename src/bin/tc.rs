@@ -136,6 +136,14 @@ fn print_status(s: &Status) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Quit quietly when the output is closed (`tcs status | head`), as
+    // command-line tools do, instead of panicking on the broken pipe.
+    #[cfg(unix)]
+    // SAFETY: restores the default action for SIGPIPE before any threads
+    // write output; no handler is installed.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let req = match &cli.cmd {
         Cmd::Up {

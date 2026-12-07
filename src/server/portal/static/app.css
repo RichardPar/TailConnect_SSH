@@ -80,11 +80,30 @@ nav.tabs .count {
   padding: 0 0.35em;
   margin-left: 0.35em;
   border-radius: 999px;
-  background: var(--warn);
+  background: var(--bad);
   color: #fff;
   font-size: 0.75rem;
+  font-weight: 600;
   text-align: center;
 }
+
+.alert {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  max-width: calc(1100px - 3rem);
+  margin: 1.5rem auto 0;
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--accent);
+  border-left-width: 4px;
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.alert[hidden] { display: none; }
+@media (max-width: 1100px) { .alert { margin: 1.5rem 1.5rem 0; } }
+.alert + main { padding-top: 1rem; }
 
 main { max-width: 1100px; margin: 0 auto; padding: 1.5rem; }
 

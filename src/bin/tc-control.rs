@@ -73,10 +73,20 @@ enum Cmd {
         /// Names for the self-signed certificate (default: this host's name).
         #[arg(long = "tls-name")]
         tls_names: Vec<String>,
-        /// Addresses new machines get: a part of 100.64.0.0/10, for example
-        /// 100.96.0.0/16 to stay clear of another network using 100.64.0.x.
+        /// The tailnet's address range, which every machine routes into its
+        /// tunnel: a /8 to /24 of 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+        /// 100.64.0.0/10 or 198.18.0.0/15. The default, 100.64.0.0/10, is
+        /// Tailscale's too: to run both on one machine, choose another, such
+        /// as 172.31.0.0/16. Changing it moves every machine into the new
+        /// range when the hub starts (100.64.0.4 becomes 172.31.0.4); every
+        /// machine must run 0.5.0 or later. MagicDNS moves too, to the
+        /// range's third-last address (172.31.255.253).
         #[arg(long, default_value = "100.64.0.0/10")]
-        ip_pool: String,
+        tailnet: String,
+        /// Addresses new machines get: a part of the tailnet (default: all
+        /// of it), for example 100.96.0.0/16.
+        #[arg(long)]
+        ip_pool: Option<String>,
         /// Don't serve the web portal (SSH only on --listen).
         #[arg(long)]
         no_portal: bool,
@@ -820,6 +830,7 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
             tls_names,
+            tailnet,
             ip_pool,
             no_portal,
             signup,
@@ -897,6 +908,7 @@ async fn main() -> Result<()> {
                 (Some(a), true) => a.domains.clone(),
                 _ => tls_names,
             };
+            let tailnet = tailconnect::Tailnet::parse(&tailnet)?;
             let tls = load_tls(&cli.state_dir, tls_cert, tls_key, tls_names)?;
             let portal = if no_portal {
                 None
@@ -914,7 +926,10 @@ async fn main() -> Result<()> {
                 domain,
                 tls,
                 portal,
-                ip_pool: tailconnect::server::db::parse_pool(&ip_pool)?,
+                tailnet,
+                ip_pool: ip_pool
+                    .map(|p| tailconnect::server::db::parse_pool(&p, tailnet))
+                    .transpose()?,
                 acme,
                 key_expiry: match key_expiry.trim() {
                     "never" => None,

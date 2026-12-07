@@ -43,8 +43,11 @@ pub struct Options {
     pub tls: crate::tls::ServerTls,
     /// The web portal, on the same port (by ALPN). `None`: SSH only.
     pub portal: Option<PortalOptions>,
-    /// Addresses new machines get (within 100.64.0.0/10).
-    pub ip_pool: (u32, u32),
+    /// The tailnet's address range. Machines outside it are moved into it
+    /// when the hub starts.
+    pub tailnet: crate::Tailnet,
+    /// Addresses new machines get (within `tailnet`); `None`: all of it.
+    pub ip_pool: Option<(u32, u32)>,
     /// Get and renew the certificate from Let's Encrypt (or another ACME
     /// server). `tls` is then only served until the first one arrives.
     pub acme: Option<acme::Config>,
@@ -339,7 +342,26 @@ pub async fn run(opts: Options) -> Result<()> {
     std::fs::create_dir_all(&opts.state_dir)?;
     let host_key = crate::keys::load_or_create(&opts.state_dir.join("ssh_host_ed25519_key"))?;
     let mut db = db::Db::open(&opts.state_dir.join("tailconnect.db"))?;
-    db.set_pool(opts.ip_pool);
+    crate::set_tailnet(opts.tailnet);
+    db.set_tailnet(opts.tailnet);
+    if let Some(pool) = opts.ip_pool {
+        db.set_pool(pool);
+    }
+    // A new range: move every machine into it, keeping each one's place
+    // where it fits.
+    let before = db
+        .setting("tailnet")?
+        .and_then(|s| crate::Tailnet::parse(&s).ok())
+        .unwrap_or(crate::Tailnet::DEFAULT);
+    let moved = db.renumber(before)?;
+    if !moved.is_empty() {
+        info!("tailnet is now {}: moved {} machines", opts.tailnet, moved.len());
+        for (name, old, new) in &moved {
+            info!("  {name}: {old} -> {new}");
+        }
+    }
+    db.set_setting("tailnet", &opts.tailnet.to_string())?;
+    info!("tailnet {} (MagicDNS at {})", opts.tailnet, opts.tailnet.dns_ip());
     db.set_key_expiry(opts.key_expiry);
     // For the admin CLI's and the portal's "default" expiry.
     db.set_setting(
@@ -624,11 +646,20 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
             endpoints,
             listen_port,
         }) if hello.kind == frame::CONTROL => {
-            if version < crate::PROTOCOL_VERSION {
-                let message = format!(
+            let tailnet = crate::tailnet();
+            let too_old = if version < crate::MIN_PROTOCOL_VERSION {
+                Some(format!(
                     "tcd protocol version {version} is too old (the hub needs {}, with end-to-end encryption); upgrade tcd",
-                    crate::PROTOCOL_VERSION
-                );
+                    crate::MIN_PROTOCOL_VERSION
+                ))
+            } else if version < 4 && tailnet != crate::Tailnet::DEFAULT {
+                Some(format!(
+                    "this network uses the addresses {tailnet}, which this tcd doesn't know about; upgrade tcd to 0.5.0 or later"
+                ))
+            } else {
+                None
+            };
+            if let Some(message) = too_old {
                 let _ = tx.send(Frame::control(&ServerMsg::Error { message })).await;
                 drop(tx);
                 let _ = writer.await;
@@ -764,11 +795,12 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
                 if last_me.as_ref() != Some(&view.me) {
                     last_me = Some(view.me.clone());
                     let w = ServerMsg::Welcome {
-                        node: view.me,
+                        node: Box::new(view.me),
                         domain: hub.domain.clone(),
-                        prefix_len: crate::TAILNET_PREFIX,
+                        prefix_len: crate::tailnet().prefix,
                         hide_ssh: hub.hide_ssh,
                         network_secret: Some(hub.network_secret.clone()),
+                        tailnet: Some(crate::tailnet().to_string()),
                     };
                     if tx.send(Frame::control(&w)).await.is_err() {
                         break;
@@ -821,8 +853,8 @@ async fn serve(hub: Arc<Hub>, conn: ServerConn, peer: SocketAddr) -> Result<()> 
 /// to the endpoints it reported, and drop anything unusable.
 fn with_observed(mut eps: Vec<SocketAddr>, observed: IpAddr, port: u16) -> Vec<SocketAddr> {
     eps.retain(|e| match e.ip() {
-        IpAddr::V4(v4) => !crate::in_tailnet(v4) && !v4.is_unspecified() && e.port() != 0,
-        IpAddr::V6(v6) => !v6.is_unspecified() && e.port() != 0,
+        IpAddr::V4(v4) => !crate::in_tailnet(v4) && !crate::is_cgnat(v4) && !v4.is_unspecified() && e.port() != 0,
+        IpAddr::V6(v6) => !crate::in_tailnet6(v6) && !crate::is_tailscale6(v6) && !v6.is_unspecified() && e.port() != 0,
     });
     if port != 0 {
         let ip = match observed {

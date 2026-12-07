@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tailconnect::client::win::{is_elevated, powershell, ps_quote, run, run_elevated};
+use tailconnect::client::win::{FW_TUNNEL, is_elevated, powershell, ps_quote, run, run_elevated};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -47,7 +47,6 @@ const FILES: &[&str] = &[
 const UNINSTALL_KEY: &str = r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TailConnect-SSH";
 const RUN_KEY: &str = r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Run";
 const FW_DIRECT: &str = "TailConnect-SSH (direct paths)";
-const FW_TUNNEL: &str = "TailConnect-SSH (tunnel)";
 
 fn install_dir() -> PathBuf {
     let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| OsString::from(r"C:\Program Files"));

@@ -420,6 +420,10 @@ async fn sharing_by_name_and_by_link() {
     let sid = r.body["id"].as_i64().unwrap();
     let with = t.get("/api/shares", &ca).await.body;
     assert_eq!(with["with_me"][0]["status"], "pending");
+    // alice is alerted to it; richard (who offered it) and bob aren't.
+    assert_eq!(t.get("/api/alerts", &ca).await.body["shares"], 1);
+    assert_eq!(t.get("/api/alerts", &cr).await.body["shares"], 0);
+    assert_eq!(t.get("/api/alerts", &cb).await.body["shares"], 0);
     assert_eq!(
         t.post(&format!("/api/shares/{sid}/accept"), json!({}), &cb)
             .await
@@ -433,6 +437,11 @@ async fn sharing_by_name_and_by_link() {
         StatusCode::OK
     );
     assert_eq!(t.get("/api/shares", &ca).await.body["with_me"][0]["status"], "active");
+    assert_eq!(
+        t.get("/api/alerts", &ca).await.body["shares"],
+        0,
+        "accepted: no longer an alert"
+    );
     // Only the owner changes ports.
     let r = t
         .post(&format!("/api/shares/{sid}/ports"), json!({"ports": "tcp:443"}), &ca)
@@ -543,6 +552,7 @@ async fn sign_up_with_approval_and_invites() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // The operator approves carol and invites erin.
     let cr = t.login("richard").await;
+    assert_eq!(t.get("/api/alerts", &cr).await.body["accounts"], 1, "carol is waiting");
     let carol = t
         .get("/api/accounts", &cr)
         .await
@@ -885,8 +895,13 @@ async fn approval_expiry_and_key_options() {
         (json!(false), json!(true))
     );
     assert_eq!(t.get("/api/v1/status", &ca).await.body["awaiting_approval"], 1);
+    assert_eq!(
+        t.get("/api/alerts", &ca).await.body,
+        json!({"shares": 0, "machines": 1, "accounts": 0})
+    );
     // Approve; set expiry.
     t.post(&format!("/api/v1/machines/{id}/approve"), json!({}), &ca).await;
+    assert_eq!(t.get("/api/alerts", &ca).await.body["machines"], 0);
     assert_eq!(t.get("/api/v1/machines", &ca).await.body[0]["approved"], true);
     let r = t
         .post(

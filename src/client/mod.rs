@@ -80,6 +80,9 @@ struct State {
     /// ports (see [`crate::knock`]).
     #[serde(default)]
     network_secret: Option<String>,
+    /// The tailnet's range, as the hub last said (`None`: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tailnet: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +151,7 @@ impl Net {
 
 struct Tun {
     ip: Ipv4Addr,
+    prefix_len: u8,
     /// The IPv6 address is set too.
     v6: bool,
     cancel: CancellationToken,
@@ -214,6 +218,9 @@ impl Daemon {
             Ok(b) => serde_json::from_slice(&b).context("parsing state.json")?,
             Err(_) => State::default(),
         };
+        if let Some(t) = state.tailnet.as_deref().and_then(|t| crate::Tailnet::parse(t).ok()) {
+            crate::set_tailnet(t);
+        }
         #[cfg(unix)]
         let bridge = match &opts.android {
             Some(a) => Some(android::Bridge::listen(a)?),
@@ -659,20 +666,53 @@ impl Daemon {
                 ServerMsg::Welcome {
                     node,
                     domain,
-                    prefix_len,
+                    prefix_len: _,
                     hide_ssh,
                     network_secret,
+                    tailnet,
                 } => {
                     info!("joined as {}.{} ({}) in {domain}", node.name, node.account, node.ip);
+                    let new_net = match tailnet.as_deref().map(crate::Tailnet::parse) {
+                        None => crate::Tailnet::DEFAULT,
+                        Some(Ok(t)) => t,
+                        Some(Err(e)) => break Err(HubError::Fatal(format!("the hub's address range: {e:#}"))),
+                    };
+                    let old_net = crate::tailnet();
+                    let net_changed = crate::set_tailnet(new_net);
+                    if net_changed {
+                        info!(
+                            "tailnet is now {new_net} (was {old_net}); MagicDNS at {}",
+                            new_net.dns_ip()
+                        );
+                        // Exit-node rules name the old range: set them up again.
+                        self.set_role(false);
+                    }
                     let (hide_changed, changed) = {
                         let mut st = self.state.lock().unwrap();
+                        let mut changed = false;
+                        let t = (new_net != crate::Tailnet::DEFAULT).then(|| new_net.to_string());
+                        if st.tailnet != t {
+                            st.tailnet = t;
+                            changed = true;
+                        }
+                        // An exit node chosen by its address: the same
+                        // machine's address in the new range.
+                        let moved = st
+                            .exit_node
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                            .and_then(|ip| old_net.moved(ip, &new_net).filter(|_| net_changed));
+                        if let Some(ip) = moved {
+                            st.exit_node = Some(ip.to_string());
+                            changed = true;
+                        }
                         let h = st.hide_ssh != hide_ssh;
                         st.hide_ssh = hide_ssh;
                         let s = network_secret.is_some() && st.network_secret != network_secret;
                         if s {
                             st.network_secret = network_secret;
                         }
-                        (h, h || s)
+                        (h, h || s || changed)
                     };
                     if changed {
                         self.save_state();
@@ -690,11 +730,11 @@ impl Daemon {
                     *auth_key = None;
                     {
                         let mut net = self.net.write().unwrap();
-                        net.me = Some(node.clone());
+                        net.me = Some((*node).clone());
                         net.domain = domain.clone();
                         net.rebuild_zone();
                     }
-                    if let Err(e) = self.ensure_tun(node.ip, prefix_len) {
+                    if let Err(e) = self.ensure_tun(node.ip, new_net.prefix) {
                         break Err(HubError::Fatal(format!("creating TUN device: {e:#}")));
                     }
                     self.set_role(node.exit_node);
@@ -967,8 +1007,31 @@ impl Daemon {
         #[cfg(unix)]
         let spec = self.bridge.as_ref().map(|_| self.tun_spec(ip));
         let mut tun = self.tun.lock().unwrap();
-        if tun.as_ref().is_some_and(|t| t.ip == ip) {
+        if tun.as_ref().is_some_and(|t| t.ip == ip && t.prefix_len == prefix_len) {
             return Ok(());
+        }
+        // A new address (the hub moved the network to another range): change
+        // the device's addresses in place. Making it again could fail while
+        // the old one is still closing.
+        #[cfg(unix)]
+        let android = spec.is_some();
+        #[cfg(not(unix))]
+        let android = false;
+        if let Some(t) = tun.as_mut().filter(|_| !android) {
+            match self.readdress(t.ip, ip, prefix_len) {
+                Ok(v6) => {
+                    info!("{} now has {ip}/{prefix_len}", self.opts.tun_name);
+                    t.ip = ip;
+                    t.prefix_len = prefix_len;
+                    t.v6 = v6;
+                    drop(tun);
+                    self.traffic.lock().unwrap().clear();
+                    *self.dns_applied.lock().unwrap() = None;
+                    self.update_dns();
+                    return Ok(());
+                }
+                Err(e) => warn!("{}: changing its address: {e:#}; making it again", self.opts.tun_name),
+            }
         }
         if let Some(old) = tun.take() {
             old.cancel.cancel();
@@ -985,6 +1048,7 @@ impl Daemon {
             *self.tun_tx.write().unwrap() = Some(tx);
             *tun = Some(Tun {
                 ip,
+                prefix_len,
                 v6: true,
                 cancel: cancel.clone(),
             });
@@ -1063,12 +1127,91 @@ impl Daemon {
                 String::new()
             }
         );
-        *tun = Some(Tun { ip, v6, cancel });
+        *tun = Some(Tun {
+            ip,
+            prefix_len,
+            v6,
+            cancel,
+        });
         drop(tun);
         // A new interface: configure its DNS from scratch.
         *self.dns_applied.lock().unwrap() = None;
         self.update_dns();
         Ok(())
+    }
+
+    /// Give the TUN device `ip`/`prefix_len` in place of `old`, and the IPv6
+    /// address that goes with it. Returns whether IPv6 is set.
+    #[cfg(target_os = "linux")]
+    fn readdress(&self, old: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> Result<bool> {
+        let dev = self.opts.tun_name.as_str();
+        exit_cmd(&["ip", "-4", "addr", "flush", "dev", dev])?;
+        exit_cmd(&["ip", "-4", "addr", "add", &format!("{ip}/{prefix_len}"), "dev", dev])?;
+        let p6 = crate::TAILNET6_PREFIX;
+        let _ = exit_cmd(&[
+            "ip",
+            "-6",
+            "addr",
+            "del",
+            &format!("{}/{p6}", crate::ip6_of(old)),
+            "dev",
+            dev,
+        ]);
+        match exit_cmd(&[
+            "ip",
+            "-6",
+            "addr",
+            "replace",
+            &format!("{}/{p6}", crate::ip6_of(ip)),
+            "dev",
+            dev,
+        ]) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                warn!("no IPv6 in the tunnel: {e:#}");
+                Ok(false)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn readdress(&self, old: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> Result<bool> {
+        let name = self.opts.tun_name.as_str();
+        let mask = Ipv4Addr::from(if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(prefix_len))
+        });
+        win::run(
+            "netsh.exe",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                &format!("name={name}"),
+                "source=static",
+                &format!("address={ip}"),
+                &format!("mask={mask}"),
+            ],
+        )?;
+        let _ = win::run(
+            "netsh.exe",
+            &[
+                "interface",
+                "ipv6",
+                "delete",
+                "address",
+                &format!("interface={name}"),
+                &format!("address={}", crate::ip6_of(old)),
+            ],
+        );
+        Ok(win::configure_adapter(name, crate::ip6_of(ip), crate::TAILNET6_PREFIX))
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn readdress(&self, _old: Ipv4Addr, _ip: Ipv4Addr, _prefix_len: u8) -> Result<bool> {
+        bail!("not supported here")
     }
 
     /// Move packets between the device and the tunnel until cancelled.
@@ -1112,7 +1255,7 @@ impl Daemon {
     #[cfg(unix)]
     fn tun_spec(&self, ip: Ipv4Addr) -> android::TunSpec {
         let mut routes = vec![
-            format!("{}/{}", crate::TAILNET_NET, crate::TAILNET_PREFIX),
+            crate::tailnet().to_string(),
             format!("{}/{}", crate::TAILNET6, crate::TAILNET6_PREFIX),
         ];
         if self.exit_in_use.read().unwrap().is_some() {
@@ -1131,7 +1274,7 @@ impl Daemon {
         android::TunSpec {
             addresses: vec![format!("{ip}/32"), format!("{}/128", crate::ip6_of(ip))],
             routes,
-            dns: vec![crate::MAGIC_DNS_IP.to_string()],
+            dns: vec![crate::magic_dns_ip().to_string()],
             search: search.into_iter().collect(),
             mtu: self.opts.mtu,
         }
@@ -1170,7 +1313,7 @@ impl Daemon {
         let old = self.tun.lock().unwrap().take();
         if let Some(t) = old {
             t.cancel.cancel();
-            if let Err(e) = self.ensure_tun(t.ip, crate::TAILNET_PREFIX) {
+            if let Err(e) = self.ensure_tun(t.ip, crate::tailnet().prefix) {
                 warn!("android: {e:#}");
             }
         }
@@ -1216,7 +1359,7 @@ impl Daemon {
         let Some((_, dst)) = crate::packet::ip_addrs(&pkt) else {
             return;
         };
-        if dst == IpAddr::V4(crate::MAGIC_DNS_IP) {
+        if dst == IpAddr::V4(crate::magic_dns_ip()) {
             self.answer_dns(&pkt);
             return;
         }
@@ -1352,7 +1495,7 @@ impl Daemon {
             // the internet, and only for machines allowed to use it.
             from_tunnel == Some(via)
                 && crate::machine_of(dst).is_none()
-                && dst != IpAddr::V4(crate::MAGIC_DNS_IP)
+                && dst != IpAddr::V4(crate::magic_dns_ip())
                 && !matches!(dst, IpAddr::V6(v6) if crate::in_tailnet6(v6))
                 && self.may_use_me_as_exit(via)
                 && self.exit_may_reach(via, dst)
@@ -1424,7 +1567,7 @@ impl Daemon {
                 #[cfg(unix)]
                 match (answer, tun) {
                     (Some(a), Some(tx)) => {
-                        let out = crate::packet::build_udp(crate::MAGIC_DNS_IP, src, 53, sport, &a);
+                        let out = crate::packet::build_udp(crate::magic_dns_ip(), src, 53, sport, &a);
                         let _ = tx.try_send(out);
                     }
                     (None, _) => {
@@ -1444,7 +1587,7 @@ impl Daemon {
             return;
         }
         if let Some(resp) = resp {
-            let out = crate::packet::build_udp(crate::MAGIC_DNS_IP, u.src, 53, u.sport, &resp);
+            let out = crate::packet::build_udp(crate::magic_dns_ip(), u.src, 53, u.sport, &resp);
             let tun = self.tun_tx.read().unwrap().clone();
             if let Some(tx) = tun {
                 let _ = tx.try_send(out);
@@ -1461,7 +1604,7 @@ impl Daemon {
         }
         let id = u16::from_be_bytes([u.payload[0], u.payload[1]]);
         if self.dns_pending.lock().unwrap().take(u.dport, id) {
-            *pkt = crate::packet::build_udp(crate::MAGIC_DNS_IP, u.dst, 53, u.dport, u.payload);
+            *pkt = crate::packet::build_udp(crate::magic_dns_ip(), u.dst, 53, u.dport, u.payload);
         }
     }
 
@@ -1581,14 +1724,18 @@ pub fn parse_server(s: &str) -> Result<(String, u16)> {
     }
 }
 
-/// Addresses of this machine's interfaces where peers may reach the direct
-/// listener: everything except loopback, link-local and the tailnet.
 /// May peers try `ip` for a direct session? Not loopback, link-local or a
-/// tunnel address.
+/// tunnel address (ours or Tailscale's).
 fn usable_endpoint(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !crate::in_tailnet(v4),
-        IpAddr::V6(v6) => !v6.is_loopback() && (v6.segments()[0] & 0xffc0) != 0xfe80 && !crate::in_tailnet6(v6),
+        // Never a tunnel address, ours or (100.64.0.0/10) Tailscale's.
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !crate::in_tailnet(v4) && !crate::is_cgnat(v4),
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+                && !crate::in_tailnet6(v6)
+                && !crate::is_tailscale6(v6)
+        }
     }
 }
 
@@ -1745,7 +1892,7 @@ fn apply_dns(tun: &str, search: String, routes: Vec<String>, all: bool) {
     let tun = tun.to_string();
     tokio::task::spawn_blocking(move || {
         let run = |args: &[&str]| std::process::Command::new("resolvectl").args(args).output();
-        let dns = crate::MAGIC_DNS_IP.to_string();
+        let dns = crate::magic_dns_ip().to_string();
         match run(&["dns", &tun, &dns]) {
             Ok(o) if o.status.success() => {
                 let mut domains: Vec<String> = vec![search.clone()];

@@ -93,7 +93,21 @@ pub fn restrict_dir(dir: &Path) {
 /// Settings for a new adapter: its IPv6 address (and so the route for the
 /// tailnet's /48), and a low metric so its routes and DNS come first.
 /// Returns whether IPv6 is set up.
+/// The firewall rule (made by `tcd install`) that lets the tunnel's
+/// addresses in.
+pub const FW_TUNNEL: &str = "TailConnect-SSH (tunnel)";
+
 pub fn configure_adapter(name: &str, ip6: Ipv6Addr, prefix: u8) -> bool {
+    // The rule names the tailnet's addresses, which the hub chooses.
+    let script = format!(
+        "Set-NetFirewallRule -DisplayName {rule} -LocalAddress {v4},{v6} -ErrorAction SilentlyContinue",
+        rule = ps_quote(FW_TUNNEL),
+        v4 = ps_quote(&crate::tailnet().to_string()),
+        v6 = ps_quote(&format!("{}/{}", crate::TAILNET6, crate::TAILNET6_PREFIX)),
+    );
+    if let Err(e) = powershell(&script) {
+        warn!("firewall: the tunnel's rule: {e:#}");
+    }
     let iface = format!("interface={name}");
     for fam in ["ipv4", "ipv6"] {
         if let Err(e) = run("netsh.exe", &["interface", fam, "set", "interface", &iface, "metric=5"]) {
@@ -140,7 +154,7 @@ pub fn apply_dns(adapter: String, search: String, zones: Vec<String>, all: bool)
              Set-DnsClient -InterfaceAlias {adapter} -ConnectionSpecificSuffix {search} -RegisterThisConnectionsAddress $false\n\
              Clear-DnsClientCache",
             tag = ps_quote(NRPT_TAG),
-            dns = ps_quote(&crate::MAGIC_DNS_IP.to_string()),
+            dns = ps_quote(&crate::magic_dns_ip().to_string()),
             adapter = ps_quote(&adapter),
             search = ps_quote(&search),
         );
@@ -148,11 +162,11 @@ pub fn apply_dns(adapter: String, search: String, zones: Vec<String>, all: bool)
             Ok(_) => info!(
                 "MagicDNS: {} via {} (suffix {search})",
                 namespaces.join(", "),
-                crate::MAGIC_DNS_IP
+                crate::magic_dns_ip()
             ),
             Err(e) => warn!(
                 "MagicDNS not configured ({e:#}); names still resolve with `nslookup NAME {}`",
-                crate::MAGIC_DNS_IP
+                crate::magic_dns_ip()
             ),
         }
     });

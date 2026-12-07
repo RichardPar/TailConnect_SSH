@@ -31,30 +31,30 @@ pub struct Db {
     conn: Connection,
     /// How long new (and renewed) machines stay authorised; `None`: forever.
     key_expiry: Option<i64>,
-    /// Addresses new machines get, inclusive (within 100.64.0.0/10).
+    /// The tailnet's range (see [`crate::Tailnet`]).
+    tailnet: crate::Tailnet,
+    /// Addresses new machines get, inclusive (within `tailnet`).
     pool: (u32, u32),
 }
 
-/// The whole tailnet range.
-const FULL_POOL: (u32, u32) = (0x6440_0000, 0x647f_ffff);
-
 /// Parse an address pool such as `100.96.0.0/16`. It must lie within
-/// 100.64.0.0/10, the range every machine routes into its tunnel.
-pub fn parse_pool(s: &str) -> Result<(u32, u32)> {
+/// `tailnet`, the range every machine routes into its tunnel.
+pub fn parse_pool(s: &str, tailnet: crate::Tailnet) -> Result<(u32, u32)> {
     let (a, len) = s
         .trim()
         .split_once('/')
         .context("write the pool as ADDRESS/PREFIX, like 100.96.0.0/16")?;
     let a: Ipv4Addr = a.parse().context("bad pool address")?;
     let len: u32 = len.parse().context("bad pool prefix length")?;
-    if !(10..=30).contains(&len) {
-        bail!("pool prefix length must be 10 to 30");
+    if !(u32::from(tailnet.prefix)..=30).contains(&len) {
+        bail!("pool prefix length must be {} to 30", tailnet.prefix);
     }
     let mask = u32::MAX << (32 - len);
     let start = u32::from(a) & mask;
     let end = start | !mask;
-    if start < FULL_POOL.0 || end > FULL_POOL.1 {
-        bail!("the pool must lie within 100.64.0.0/10");
+    let (lo, hi) = tailnet.bounds();
+    if start < lo || end > hi {
+        bail!("the pool must lie within the tailnet, {tailnet}");
     }
     Ok((start, end))
 }
@@ -492,7 +492,8 @@ impl Db {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS authkeys_prefix ON authkeys(prefix)")?;
         Ok(Db {
             conn,
-            pool: FULL_POOL,
+            tailnet: crate::Tailnet::DEFAULT,
+            pool: crate::Tailnet::DEFAULT.bounds(),
             key_expiry: Some(DEFAULT_KEY_EXPIRY),
         })
     }
@@ -504,7 +505,8 @@ impl Db {
         migrate(&mut conn).unwrap();
         Db {
             conn,
-            pool: FULL_POOL,
+            tailnet: crate::Tailnet::DEFAULT,
+            pool: crate::Tailnet::DEFAULT.bounds(),
             key_expiry: Some(DEFAULT_KEY_EXPIRY),
         }
     }
@@ -512,6 +514,55 @@ impl Db {
     /// Hand out addresses from `pool` only (see [`parse_pool`]).
     pub fn set_pool(&mut self, pool: (u32, u32)) {
         self.pool = pool;
+    }
+
+    /// Use `tailnet`, handing out addresses from all of it.
+    pub fn set_tailnet(&mut self, tailnet: crate::Tailnet) {
+        self.tailnet = tailnet;
+        self.pool = tailnet.bounds();
+    }
+
+    /// Move every machine outside `self.tailnet` into it: to the same
+    /// offset from its start as in `from` (100.64.0.4 → 172.31.0.4), or,
+    /// where that's not free, to the next free address. Returns each move
+    /// as (name.account, old, new).
+    pub fn renumber(&mut self, from: crate::Tailnet) -> Result<Vec<(String, Ipv4Addr, Ipv4Addr)>> {
+        let to = self.tailnet;
+        let pool = self.pool;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let nodes: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT n.id, n.name || '.' || a.name, n.ip FROM nodes n JOIN accounts a ON a.id = n.account_id ORDER BY n.id",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut moved = Vec::new();
+        for (id, name, ip) in nodes {
+            let Ok(old) = ip.parse::<Ipv4Addr>() else { continue };
+            if to.contains(old) && old != to.dns_ip() {
+                continue;
+            }
+            let taken = |ip: Ipv4Addr| -> Result<bool> {
+                Ok(
+                    tx.query_row("SELECT COUNT(*) FROM nodes WHERE ip = ?1", [ip.to_string()], |r| {
+                        r.get::<_, i64>(0)
+                    })? > 0,
+                )
+            };
+            let same = match from.moved(old, &to) {
+                Some(c) if usable(c, to) && !taken(c)? => Some(c),
+                _ => None,
+            };
+            let new = match same {
+                Some(c) => c,
+                None => next_ip(&tx, pool, to)?,
+            };
+            tx.execute("UPDATE nodes SET ip = ?1 WHERE id = ?2", params![new.to_string(), id])?;
+            moved.push((name, old, new));
+        }
+        tx.commit()?;
+        Ok(moved)
     }
 
     /// Changes whenever another connection commits a write.
@@ -688,7 +739,7 @@ impl Db {
             |r| r.get(0),
         )?;
         let name = unique_name(&tx, k.account_id, hostname)?;
-        let ip = next_ip(&tx, self.pool)?;
+        let ip = next_ip(&tx, self.pool, self.tailnet)?;
         tx.execute(
             "INSERT INTO nodes(account_id, name, ip, key, hostname, created, last_seen, expires, approved, ephemeral)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
@@ -1419,9 +1470,15 @@ fn unique_name(conn: &Connection, account_id: i64, base: &str) -> Result<String>
     unreachable!()
 }
 
-/// Lowest free address in 100.64.0.0/10 (unique across all accounts),
-/// skipping .0, .255 and the DNS address.
-fn next_ip(conn: &Connection, pool: (u32, u32)) -> Result<Ipv4Addr> {
+/// May a machine have `ip` in `tailnet`? Not .0, .255 or the DNS address.
+fn usable(ip: Ipv4Addr, tailnet: crate::Tailnet) -> bool {
+    let last = ip.octets()[3];
+    tailnet.contains(ip) && last != 0 && last != 255 && ip != tailnet.dns_ip()
+}
+
+/// Lowest free address in the pool (unique across all accounts), skipping
+/// .0, .255 and the DNS address.
+fn next_ip(conn: &Connection, pool: (u32, u32), tailnet: crate::Tailnet) -> Result<Ipv4Addr> {
     let mut st = conn.prepare("SELECT ip FROM nodes")?;
     let used: HashSet<Ipv4Addr> = st
         .query_map([], |r| r.get::<_, String>(0))?
@@ -1429,8 +1486,7 @@ fn next_ip(conn: &Connection, pool: (u32, u32)) -> Result<Ipv4Addr> {
         .collect();
     for n in pool.0..=pool.1 {
         let ip = Ipv4Addr::from(n);
-        let last = ip.octets()[3];
-        if last == 0 || last == 255 || ip == crate::MAGIC_DNS_IP || used.contains(&ip) {
+        if !usable(ip, tailnet) || used.contains(&ip) {
             continue;
         }
         return Ok(ip);
@@ -1516,15 +1572,61 @@ mod tests {
 
     #[test]
     fn address_pool() {
-        assert_eq!(parse_pool("100.96.0.0/16").unwrap(), (0x6460_0000, 0x6460_ffff));
-        assert!(parse_pool("10.0.0.0/8").is_err());
-        assert!(parse_pool("100.64.0.0/9").is_err());
+        let d = crate::Tailnet::DEFAULT;
+        assert_eq!(parse_pool("100.96.0.0/16", d).unwrap(), (0x6460_0000, 0x6460_ffff));
+        assert!(parse_pool("10.0.0.0/8", d).is_err());
+        assert!(parse_pool("100.64.0.0/9", d).is_err());
+        let t = crate::Tailnet::parse("172.31.0.0/16").unwrap();
+        assert!(parse_pool("100.96.0.0/16", t).is_err());
+        assert!(parse_pool("172.31.0.0/15", t).is_err());
+        assert_eq!(parse_pool("172.31.4.0/24", t).unwrap(), (0xac1f_0400, 0xac1f_04ff));
         let mut db = db_with(&["r"]);
-        db.set_pool(parse_pool("100.96.0.0/24").unwrap());
+        db.set_pool(parse_pool("100.96.0.0/24", d).unwrap());
         let k = db.create_authkey("r", true, None).unwrap();
         assert_eq!(
             db.register("ssh-ed25519 A", "a", &k).unwrap().ip,
             Ipv4Addr::new(100, 96, 0, 1)
+        );
+    }
+
+    #[test]
+    fn renumbering_into_another_range() {
+        let mut db = db_with(&["r", "s"]);
+        let k = db.create_authkey("r", true, None).unwrap();
+        let ks = db.create_authkey("s", true, None).unwrap();
+        let a = db.register("ssh-ed25519 A", "a", &k).unwrap().ip;
+        let b = db.register("ssh-ed25519 B", "b", &ks).unwrap().ip;
+        assert_eq!((a, b), (Ipv4Addr::new(100, 64, 0, 1), Ipv4Addr::new(100, 64, 0, 2)));
+        // Too far in to keep its place in a /16, and one on the DNS address.
+        db.conn
+            .execute("UPDATE nodes SET ip = '100.96.0.7' WHERE name = 'b'", [])
+            .unwrap();
+        db.register("ssh-ed25519 C", "c", &k).unwrap();
+        db.conn
+            .execute("UPDATE nodes SET ip = '172.31.255.253' WHERE name = 'c'", [])
+            .unwrap();
+        let t = crate::Tailnet::parse("172.31.0.0/16").unwrap();
+        db.set_tailnet(t);
+        let moved = db.renumber(crate::Tailnet::DEFAULT).unwrap();
+        fn ip(db: &Db, n: &str) -> Ipv4Addr {
+            db.nodes().unwrap().into_iter().find(|x| x.name == n).unwrap().ip
+        }
+        assert_eq!(ip(&db, "a"), Ipv4Addr::new(172, 31, 0, 1));
+        assert_eq!(ip(&db, "b"), Ipv4Addr::new(172, 31, 0, 2));
+        assert_eq!(ip(&db, "c"), Ipv4Addr::new(172, 31, 0, 3));
+        assert_eq!(moved.len(), 3);
+        assert_eq!(moved[0], ("a.r".to_string(), a, Ipv4Addr::new(172, 31, 0, 1)));
+        // Nothing to do the second time; and back again.
+        assert!(db.renumber(crate::Tailnet::DEFAULT).unwrap().is_empty());
+        db.set_tailnet(crate::Tailnet::DEFAULT);
+        db.renumber(t).unwrap();
+        assert_eq!(ip(&db, "a"), Ipv4Addr::new(100, 64, 0, 1));
+        // New machines get the range's addresses.
+        db.set_tailnet(t);
+        db.renumber(crate::Tailnet::DEFAULT).unwrap();
+        assert_eq!(
+            db.register("ssh-ed25519 D", "d", &k).unwrap().ip,
+            Ipv4Addr::new(172, 31, 0, 4)
         );
     }
 

@@ -103,6 +103,7 @@ pub fn routes() -> Router<Arc<Portal>> {
         .route("/signup", post(signup))
         .route("/me", get(me))
         .route("/status", get(status))
+        .route("/alerts", get(alerts))
         .route("/me/password", post(change_password))
         .route("/machines", get(machines))
         .route("/machines/{id}", delete(remove_machine))
@@ -311,6 +312,33 @@ async fn me(State(p): P, me: Me, headers: HeaderMap) -> ApiResult {
         "server": server,
         "tls_fingerprint": p.cfg.tls_fingerprint,
     }))
+}
+
+/// What's waiting for `me` to act on, for the portal's badges: shares
+/// offered to my account and not yet accepted, machines waiting for
+/// approval, and (operators) accounts waiting for approval.
+async fn alerts(State(p): P, me: Me) -> ApiResult {
+    let db = p.db.lock().unwrap();
+    let mine = me.account_id();
+    let shares = db
+        .shares()?
+        .iter()
+        .filter(|s| !s.accepted && mine.is_some() && Some(s.account_id) == mine)
+        .count();
+    let machines = db
+        .nodes()?
+        .iter()
+        .filter(|n| !n.approved && me.may(n.account_id))
+        .count();
+    let accounts = if me.operator {
+        db.accounts()?
+            .iter()
+            .filter(|a| a.status == crate::server::db::Status::Pending)
+            .count()
+    } else {
+        0
+    };
+    ok(json!({ "shares": shares, "machines": machines, "accounts": accounts }))
 }
 
 /// A summary: the server, and counts of what `me` may see.

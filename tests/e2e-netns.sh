@@ -10,7 +10,7 @@
 #         2001:db8:1::10) and a DNS server. alpha can be the exit node to it.
 #
 # Each machine needs its own namespace: two TUN devices in one namespace
-# would both route 100.64.0.0/10, and traffic would leave through either.
+# would both route the tailnet, and traffic would leave through either.
 #
 # Checks: joining, refusal of bad keys and TLS pins, ping/TCP/MagicDNS over
 # the hub with end-to-end encryption, account isolation, a one-way share
@@ -20,6 +20,8 @@
 # sign-up with approval.
 #
 # Usage: tests/e2e-netns.sh   (after `cargo build`; BIN=target/release to test that)
+# TAILNET=RANGE: the hub's --tailnet (default 172.31.0.0/16; 100.64.0.0/10,
+# the hub's own default, is needed for an older tc-control or tcd).
 set -euo pipefail
 
 if [[ "${TC_E2E_INNER:-}" != 1 ]]; then
@@ -32,6 +34,12 @@ BIN=${BIN:-$ROOT/target/debug}
 # $BIN). BRAVO_TCD=PATH: bravo runs that tcd (an older one, say), to test
 # mixed versions.
 HIDE_SSH=${HIDE_SSH:-1}
+TAILNET=${TAILNET:-172.31.0.0/16}
+# MagicDNS's address, and the start of every machine's address.
+read -r DNSIP NETPFX < <(python3 -c "
+import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1])
+dns='100.100.100.100' if str(n)=='100.64.0.0/10' else str(n.broadcast_address-2)
+print(dns, '.'.join(str(n.network_address).split('.')[:2])+'.')" "$TAILNET")
 W=$(mktemp -d "${TMPDIR:-/tmp}/tc-e2e.XXXXXX")
 PIDS=()
 cleanup() {
@@ -156,10 +164,15 @@ PIDS+=("$!")
 
 # Hub, with two accounts.
 ctl() { TC_STATE_DIR="$W/hub" "$BIN/tc-control" "$@"; }
-TC_STATE_DIR="$W/hub" "$BIN/tc-control" serve --listen 0.0.0.0:443 --domain tc.internal --tls-name hub.test --ephemeral-timeout 6s \
-    $([[ $HIDE_SSH == 1 ]] && echo --hide-ssh) >"$W/hub.log" 2>&1 &
-PIDS+=("$!")
-wait_for 40 grep -q "listening on" "$W/hub.log" || fail "hub did not start"
+start_hub() {
+    TC_STATE_DIR="$W/hub" "$BIN/tc-control" serve --listen 0.0.0.0:443 --domain tc.internal --tls-name hub.test --ephemeral-timeout 6s \
+        $([[ $HIDE_SSH == 1 ]] && echo --hide-ssh) $([[ $TAILNET != 100.64.0.0/10 ]] && echo --tailnet "$TAILNET") \
+        >>"$W/hub.log" 2>&1 &
+    HUBPID=$!
+    PIDS+=("$HUBPID")
+    wait_for 40 sh -c "[ \$(grep -c 'listening on' '$W/hub.log') -ge $1 ]" || fail "hub did not start"
+}
+start_hub 1
 FP=$(ctl fingerprint | awk '/TLS fingerprint/ {print $3}')
 PW="correct horse battery staple"
 echo "$PW" | ctl accounts create richard --operator --password >/dev/null
@@ -286,6 +299,9 @@ tc_ bravo up --server 10.99.0.1 --tls-fingerprint "$FP" --authkey "$KR" >/dev/nu
 tc_ charlie up --server 10.98.0.1 --tls-fingerprint "$FP" --authkey "$KA" >/dev/null || fail "charlie up"
 A=$(tc_ alpha ip); B=$(tc_ bravo ip); C=$(tc_ charlie ip)
 pass "joined: alpha=$A bravo=$B (richard), charlie=$C (alice, with the portal's key)"
+for m in "$A" "$B" "$C"; do [[ $m == "$NETPFX"* ]] || fail "address $m isn't in the tailnet $TAILNET"; done
+on bravo ip -4 route | grep -q "^$TAILNET dev tc-bravo" || { on bravo ip -4 route; fail "bravo doesn't route $TAILNET into its tunnel"; }
+pass "addresses and routes in the tailnet $TAILNET (MagicDNS at $DNSIP)"
 ONLINE=$(apic GET /api/machines | python3 -c "import json,sys; print(sorted(m['name']+'.'+m['account'] for m in json.load(sys.stdin) if m['online']))")
 [[ $ONLINE == "['alpha.richard', 'bravo.richard', 'charlie.alice']" ]] || fail "portal's online machines: $ONLINE"
 
@@ -304,7 +320,7 @@ wait_status bravo "alpha.richard.*hub, e2e" "no e2e session bravo -> alpha"
 pass "ping both ways through the hub, end-to-end encrypted"
 
 for q in bravo.richard.tc.internal bravo bravo.richard; do
-    ANS=$(dig +short +time=2 +tries=2 @100.100.100.100 "$q" A)
+    ANS=$(dig +short +time=2 +tries=2 @$DNSIP "$q" A)
     [[ "$ANS" == "$B" ]] || fail "MagicDNS $q -> '$ANS'"
 done
 pass "MagicDNS: bravo.richard.tc.internal, bravo.richard, bravo"
@@ -333,10 +349,10 @@ pass "traffic: counted by tcd, shown in tc status, reported to the portal with a
 
 # ---- Isolation ----
 status_has alpha charlie && fail "alpha sees charlie (another account)"
-[[ $(tc_ charlie status | grep -c 100.64) == 1 ]] || { tc_ charlie status; fail "charlie sees other accounts' machines"; }
+[[ $(tc_ charlie status | grep -c "^$NETPFX") == 1 ]] || { tc_ charlie status; fail "charlie sees other accounts' machines"; }
 cant_ping charlie "$A" || fail "charlie reached alpha without a share"
 cant_ping alpha "$C" || fail "alpha reached charlie"
-ANS=$(on charlie dig +short +time=2 +tries=1 @100.100.100.100 alpha.richard.tc.internal A)
+ANS=$(on charlie dig +short +time=2 +tries=1 @$DNSIP alpha.richard.tc.internal A)
 [[ -z "$ANS" ]] || fail "charlie resolves alpha.richard before any share"
 pass "accounts are isolated (maps, DNS, traffic)"
 
@@ -354,7 +370,7 @@ can_tcp charlie "$A" 9000 || fail "charlie can't reach shared port 9000"
 can_tcp charlie "$A" 9001 && fail "charlie reached unshared port 9001"
 cant_ping alpha "$C" || fail "shared alpha opened a connection to charlie"
 status_has bravo charlie && fail "bravo (not shared) sees charlie"
-ANS=$(on charlie dig +short +time=2 +tries=2 @100.100.100.100 alpha.richard A)
+ANS=$(on charlie dig +short +time=2 +tries=2 @$DNSIP alpha.richard A)
 [[ "$ANS" == "$A" ]] || fail "charlie resolves alpha.richard -> '$ANS'"
 wait_status charlie "filter: [0-9]* packets dropped" "charlie's filter didn't count alpha's pings"
 pass "share: charlie -> alpha on icmp,tcp:9000 only; alpha can't open connections back; bravo not exposed"
@@ -362,13 +378,13 @@ pass "share: charlie -> alpha on icmp,tcp:9000 only; alpha can't open connection
 # ---- Per-account DNS domains ----
 ctl accounts domain alice acme.internal >/dev/null
 wait_status charlie "charlie.acme.internal" "charlie's name didn't move to acme.internal"
-ANS=$(dig +short +time=2 +tries=2 @100.100.100.100 charlie.acme.internal A)
+ANS=$(dig +short +time=2 +tries=2 @$DNSIP charlie.acme.internal A)
 [[ "$ANS" == "$C" ]] || fail "alpha: charlie.acme.internal -> '$ANS'"
-ANS=$(dig +short +time=2 +tries=1 @100.100.100.100 charlie.alice.tc.internal A)
+ANS=$(dig +short +time=2 +tries=1 @$DNSIP charlie.alice.tc.internal A)
 [[ -z "$ANS" ]] || fail "the old name still resolves: '$ANS'"
-ANS=$(on charlie dig +short +time=2 +tries=2 @100.100.100.100 charlie A)
+ANS=$(on charlie dig +short +time=2 +tries=2 @$DNSIP charlie A)
 [[ "$ANS" == "$C" ]] || fail "charlie: short name under its own domain -> '$ANS'"
-ANS=$(on charlie dig +short +time=2 +tries=2 @100.100.100.100 alpha.richard.tc.internal A)
+ANS=$(on charlie dig +short +time=2 +tries=2 @$DNSIP alpha.richard.tc.internal A)
 [[ "$ANS" == "$A" ]] || fail "charlie: other accounts keep their names -> '$ANS'"
 [[ "$(tc_ alpha ip charlie.acme.internal)" == "$C" ]] || fail "tc ip charlie.acme.internal"
 ctl accounts domain alice default >/dev/null
@@ -412,7 +428,7 @@ B6=$(python3 -c "import ipaddress; print(ipaddress.IPv6Address(int(ipaddress.IPv
 on bravo ip -6 addr show dev tc-bravo | grep -q "$B6" || fail "bravo has no tunnel IPv6 address $B6"
 wait_for 10 can_ping alpha "$B6" || fail "ping6 alpha -> bravo ($B6)"
 can_ping bravo "$A6" || fail "ping6 bravo -> alpha ($A6)"
-ANS=$(dig +short +time=2 +tries=2 @100.100.100.100 bravo AAAA)
+ANS=$(dig +short +time=2 +tries=2 @$DNSIP bravo AAAA)
 [[ "$ANS" == "$B6" ]] || fail "MagicDNS AAAA bravo -> '$ANS'"
 pass "IPv6 inside the tunnel: addresses derived from IPv4, ping6 both ways, MagicDNS AAAA"
 
@@ -432,9 +448,9 @@ SEEN=$(web bravo 203.0.113.10)
 [[ "$SEEN" == 203.0.113.1 ]] || fail "IPv4 through the exit node: web sees '$SEEN'"
 SEEN6=$(web bravo 2001:db8:1::10)
 [[ "$SEEN6" == 2001:db8:1::1 ]] || fail "IPv6 through the exit node: web sees '$SEEN6'"
-ANS=$(on bravo dig +short +time=2 +tries=2 @100.100.100.100 web.example A)
+ANS=$(on bravo dig +short +time=2 +tries=2 @$DNSIP web.example A)
 [[ "$ANS" == 203.0.113.10 ]] || fail "DNS through the exit node: web.example -> '$ANS'"
-ANS=$(on bravo dig +short +time=2 +tries=2 @100.100.100.100 alpha A)
+ANS=$(on bravo dig +short +time=2 +tries=2 @$DNSIP alpha A)
 [[ "$ANS" == "$A" ]] || fail "MagicDNS names still answered locally while using an exit node"
 on bravo ip rule | grep -q "lookup 7443" || fail "no policy routing rule on bravo"
 pass "exit node: bravo's IPv4 and IPv6 internet traffic leaves through alpha (NAT), DNS resolved there"
@@ -454,7 +470,7 @@ tc_ charlie up --exit-node alpha.richard >/dev/null || fail "charlie up --exit-n
 wait_status charlie "internet traffic and DNS go through alpha.richard" "charlie not using alpha"
 SEEN=$(web charlie 203.0.113.10)
 [[ "$SEEN" == 203.0.113.1 ]] || fail "charlie's traffic through the shared exit node: web sees '$SEEN'"
-ANS=$(on charlie dig +short +time=2 +tries=2 @100.100.100.100 web.example A)
+ANS=$(on charlie dig +short +time=2 +tries=2 @$DNSIP web.example A)
 [[ "$ANS" == 203.0.113.10 ]] || fail "DNS through the shared exit node: web.example -> '$ANS'"
 # Not the exit node's own network: bravo's address on alpha's link, and an
 # IPv6 address on alpha's "internet" link (alpha's own subnet).
@@ -548,6 +564,43 @@ fi
 wait_status bravo "internet traffic and DNS go through alpha.richard" "bravo's exit node choice not kept across a restart"
 [[ "$(web bravo 203.0.113.10)" == 203.0.113.1 ]] || fail "exit node over the direct path"
 pass "exit node choice kept across restarts; works over the direct path too"
+
+# ---- Moving the network to another range ----
+# The hub restarts with another --tailnet: every machine moves (keeping its
+# place), and routes, MagicDNS, direct paths and the exit node follow.
+if [[ -z ${BRAVO_TCD:-} ]] && "$BIN/tc-control" serve --help | grep -q -- --tailnet; then
+    OLDNET=$TAILNET
+    if [[ $TAILNET == 100.64.0.0/10 ]]; then TAILNET=172.31.0.0/16; else TAILNET=100.64.0.0/10; fi
+    read -r DNSIP NETPFX < <(python3 -c "
+import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1])
+dns='100.100.100.100' if str(n)=='100.64.0.0/10' else str(n.broadcast_address-2)
+print(dns, '.'.join(str(n.network_address).split('.')[:2])+'.')" "$TAILNET")
+    kill "$HUBPID"
+    wait "$HUBPID" 2>/dev/null || true
+    start_hub 2
+    grep -q "tailnet is now $TAILNET: moved" "$W/hub.log" || fail "hub didn't move the machines to $TAILNET"
+    for n in alpha bravo charlie; do
+        wait_for 60 sh -c "'$BIN/tc' --socket '$n.sock' ip | grep -q '^$NETPFX'" || { tc_ "$n" status; fail "$n didn't move to $TAILNET"; }
+    done
+    A2=$(tc_ alpha ip); B2=$(tc_ bravo ip); C2=$(tc_ charlie ip)
+    # The test servers were bound to alpha's old address.
+    serve_tcp alpha "$A2" 9000
+    serve_tcp alpha "$A2" 9001
+    [[ $(python3 -c "import ipaddress as i,sys; a,b,o,n=sys.argv[1:]; print(int(i.ip_address(a))-int(i.ip_network(o).network_address)==int(i.ip_address(b))-int(i.ip_network(n).network_address))" "$A" "$A2" "$OLDNET" "$TAILNET") == True ]] \
+        || fail "alpha didn't keep its place: $A -> $A2"
+    on bravo ip -4 route | grep -q "^$TAILNET dev tc-bravo" || { on bravo ip -4 route; fail "bravo doesn't route $TAILNET"; }
+    on bravo ip -4 route | grep -q "^$OLDNET dev" && { on bravo ip -4 route; fail "bravo still routes $OLDNET"; }
+    wait_for 60 status_has alpha 'bravo.richard *direct' || { tc_ alpha status; fail "no direct path alpha->bravo after moving"; }
+    can_ping alpha "$B2" || fail "ping alpha -> bravo after moving"
+    can_tcp charlie "$A2" 9001 || fail "charlie -> alpha:9001 after moving"
+    can_tcp charlie "$A2" 9000 && fail "charlie reached unshared alpha:9000 after moving"
+    ANS=$(on alpha dig +short +time=2 +tries=2 @$DNSIP bravo A)
+    [[ "$ANS" == "$B2" ]] || fail "MagicDNS at $DNSIP after moving: bravo = '$ANS'"
+    wait_status bravo "internet traffic and DNS go through alpha.richard" "bravo's exit node lost after moving"
+    [[ "$(web bravo 203.0.113.10)" == 203.0.113.1 ]] || fail "exit node after moving"
+    pass "network moved from $OLDNET to $TAILNET: $A -> $A2, $B -> $B2, $C -> $C2; routes, MagicDNS ($DNSIP), shares, direct paths and the exit node follow"
+    A=$A2 B=$B2 C=$C2
+fi
 
 # ---- Removal ----
 ctl nodes remove bravo.richard >/dev/null

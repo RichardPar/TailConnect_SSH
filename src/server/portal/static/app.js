@@ -221,6 +221,7 @@ const state = {
   account: "", // operator's chosen account for keys and rules
   accounts: [],
   secret: null, // {title, value, extra} shown once
+  alerts: { shares: 0, machines: 0, accounts: 0 }, // waiting for this user to act
 };
 
 const app = document.getElementById("app");
@@ -229,12 +230,21 @@ async function boot() {
   try { state.info = await api("GET", "/info"); } catch (e) { state.info = { signup: "off", domain: "" }; }
   try { state.me = await api("GET", "/me"); } catch (_) { state.me = null; }
   render();
-  setInterval(() => { if (state.me && state.tab === "machines" && !document.querySelector("dialog")) refresh(); }, 10000);
+  // Every 10 s: the machines tab (live status), elsewhere just the badges.
+  setInterval(() => {
+    if (!state.me || document.querySelector("dialog")) return;
+    if (state.tab === "machines") refresh(); else updateAlerts();
+  }, 10000);
 }
 
 function render() {
   app.replaceChildren(state.me ? shell() : (state.view === "signup" ? signupView() : loginView()));
-  if (state.me) refresh();
+  if (state.me) {
+    paintAlerts(); // the last counts at once, without waiting for the server
+    refresh();
+  } else {
+    document.title = "TailConnect";
+  }
 }
 
 // ---------- sign in / sign up ----------
@@ -355,6 +365,7 @@ function shell() {
           class: state.tab === id ? "on" : "", id: "tab-" + id,
           onclick: () => { state.tab = id; state.secret = null; render(); },
         }, label))),
+    el("div", { id: "alert", class: "alert", role: "status", hidden: true }),
     content);
 }
 
@@ -367,11 +378,51 @@ async function refresh() {
       accounts: accountsTab, me: meTab,
     }[state.tab] || machinesTab)();
     content.replaceChildren(...[].concat(view));
-    const pending = state.accounts.filter((a) => a.status === "pending").length;
-    const t = document.getElementById("tab-accounts");
-    if (t) t.replaceChildren("Accounts", pending ? el("span", { class: "count" }, pending) : "");
   } catch (e) {
     content.replaceChildren(el("p", { class: "hint" }, e.message));
+  }
+  updateAlerts();
+}
+
+// ---------- alerts: what's waiting for this user ----------
+
+async function updateAlerts() {
+  if (!state.me) return;
+  try { state.alerts = await api("GET", "/alerts"); } catch (_) { return; }
+  paintAlerts();
+}
+
+const ALERT_TABS = [
+  ["machines", "machines", (n) => n + (n === 1 ? " machine is" : " machines are") + " waiting for approval"],
+  ["sharing", "shares", (n) => n + (n === 1 ? " machine has" : " machines have") + " been shared with you: accept or decline"],
+  ["accounts", "accounts", (n) => n + (n === 1 ? " account is" : " accounts are") + " waiting for approval"],
+];
+
+// A badge on each tab with something waiting, the count in the window's
+// title, and a notice (on other tabs) for machines shared with you.
+function paintAlerts() {
+  const a = state.alerts;
+  let total = 0;
+  for (const [tab, key, says] of ALERT_TABS) {
+    const n = a[key] || 0;
+    total += n;
+    const t = document.getElementById("tab-" + tab);
+    if (!t) continue;
+    const label = TABS.find(([id]) => id === tab)[1];
+    t.replaceChildren(label, n ? el("span", { class: "count", title: says(n) }, n > 99 ? "99+" : n) : "");
+    t.setAttribute("aria-label", n ? label + " (" + says(n) + ")" : label);
+  }
+  document.title = total ? "(" + total + ") TailConnect" : "TailConnect";
+  const bar = document.getElementById("alert");
+  if (!bar) return;
+  const shares = a.shares || 0;
+  if (shares && state.tab !== "sharing") {
+    bar.replaceChildren(
+      el("span", {}, ALERT_TABS[1][2](shares)),
+      el("button", { class: "primary", onclick: () => { state.tab = "sharing"; state.secret = null; render(); } }, "View"));
+    bar.hidden = false;
+  } else {
+    bar.hidden = true;
   }
 }
 

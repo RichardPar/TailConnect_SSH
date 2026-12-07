@@ -43,7 +43,8 @@ flowchart LR
 - **Noticing dead connections.** The dialling side sends SSH keepalives at random intervals of 3–7 seconds (6–14 on Android), so an idle link has no regular beat for traffic analysis to pick out. A keepalive unanswered for 10 seconds (20 on Android) closes the connection, and on Linux and Android `TCP_USER_TIMEOUT` gives up on unacknowledged data as fast, so a silently dead connection, to the hub or a peer, is noticed in about 15 seconds. The accepting side sends its own keepalives only after 15 seconds without hearing from the client. Desktops check their outgoing address every 2 seconds and the Android app checks the network every second. On another network, `tcd` drops its direct links and reconnects to the hub at once (retries start at 250 ms); if only the addresses changed, it re-reports its endpoints.
 - **Machine identity** is an Ed25519 SSH key (`/var/lib/tailconnect-ssh/machine_key`). The hub knows machines by their public key. Clients trust the hub's SSH host key on first use and pin it.
 - **TLS** uses either a trusted certificate (`--tls-cert/--tls-key`, for example from Let's Encrypt) or a self-signed one generated on first start. Clients pin a self-signed certificate by its SHA-256 fingerprint (`--tls-fingerprint`).
-- **MagicDNS.** `tcd` answers DNS at `100.100.100.100`, inside the tunnel, from its own network map. Every machine is `name.account.tc.internal`, and plain `name` works for machines of the same account. `tcd` sets this up through `systemd-resolved` (`resolvectl`) when that's available: `tc.internal` is routed to the tunnel, and the machine's own `account.tc.internal` is its search domain. The resolver also answers `name.account` when asked directly (`dig @100.100.100.100 nas.alice`), but systemd-resolved doesn't apply search domains to names with a dot in them, so applications should use the full name for other accounts' machines.
+- **Addresses.** The hub gives each machine an IPv4 address in the tailnet's range, `100.64.0.0/10` unless the hub's `--tailnet` says otherwise (see [Address range](#address-range)), and an IPv6 address in `fd74:6373:7368::/48` with the IPv4 address in its last 32 bits. Machines route the whole range into the tunnel.
+- **MagicDNS.** `tcd` answers DNS at `100.100.100.100` (or, with another range, its third-last address, such as `172.31.255.253`), inside the tunnel, from its own network map. Every machine is `name.account.tc.internal`, and plain `name` works for machines of the same account. `tcd` sets this up through `systemd-resolved` (`resolvectl`) when that's available: `tc.internal` is routed to the tunnel, and the machine's own `account.tc.internal` is its search domain. The resolver also answers `name.account` when asked directly (`dig @100.100.100.100 nas.alice`), but systemd-resolved doesn't apply search domains to names with a dot in them, so applications should use the full name for other accounts' machines.
 
 **Joining and staying connected:**
 
@@ -277,6 +278,8 @@ flowchart LR
 | Accounts | operators | Add accounts (with or without a portal password, tenant or operator); approve sign-ups; suspend and reactivate; change role; reset passwords; delete. Create and revoke **invites**. |
 | My account | everyone | Change your password (this signs you out everywhere else) |
 
+**Alerts.** A red badge on a tab counts what's waiting for you: **Sharing**, machines shared with your account that you haven't accepted or declined; **Machines**, machines waiting for approval; **Accounts** (operators), sign-ups waiting for approval. The total also shows in the browser tab's title (`(2) TailConnect`), and while shares are waiting a notice on the other tabs leads to them. The portal checks every 10 seconds, on any tab (`GET /api/alerts`).
+
 **Scripts** use the same API, under `/api/v1`, with the admin token as a bearer token: `curl -H "Authorization: Bearer $TC_ADMIN_TOKEN" https://hub.example.com/api/v1/machines`. Every endpoint is in [docs/api.md](docs/api.md).
 
 **Signing in.** Accounts sign in with a name and password. Accounts without a password only own machines. The **admin token** (`tc-control admin-token`) signs in as an operator without an account, for recovery.
@@ -483,7 +486,21 @@ ping bravo            # MagicDNS: bravo.richard.tc.internal
 
 To upgrade, build and run the same `install.sh` command again: it keeps settings and state, and restarts the service. `sudo packaging/linux/install.sh uninstall` removes everything except state and settings; add `--purge` to delete those too.
 
-If another network on the machine already uses `100.64.0.x`, as the WireGuard TailConnect does, give the hub a separate part of the range, for example `--ip-pool 100.96.0.0/16`.
+#### Address range
+
+The hub chooses the tailnet's IPv4 range with `--tailnet` (default `100.64.0.0/10`). Every machine routes all of it into its tunnel, so it must not overlap a network the machines already use. **Tailscale uses `100.64.0.0/10` too**, and drops packets from that range arriving on any interface but its own, so to run both on one machine choose another range:
+
+```sh
+tcs-control serve --tailnet 172.31.0.0/16 ...    # in TC_CONTROL_ARGS, /etc/default/tailconnect-ssh-control
+```
+
+- It must be a /8 to /24 inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `198.18.0.0/15`. Pick one your LANs, work VPN and Docker don't use (`ip route` shows what's in use).
+- MagicDNS moves to the range's third-last address (`172.31.255.253` for `172.31.0.0/16`); no machine is given it. With the default range it stays `100.100.100.100`.
+- **Changing it moves every machine** when the hub starts, to the same place in the new range where it fits (`100.64.0.4` becomes `172.31.0.4`), else to the next free address. Machines pick up the new range and address as they reconnect, without restarting: routes, MagicDNS, direct paths and exit nodes follow. Names don't change. Changing it back moves them back.
+- **Every machine must run 0.5.0 or later first.** An older `tcd` doesn't know about ranges: a hub with another range refuses it with a message to upgrade. On the default range, older machines are still accepted.
+- An exit node chosen by its address follows the machine to its new one; one chosen by name needs nothing.
+- `--ip-pool` hands out new machines' addresses from a part of the range only, for example `--ip-pool 172.31.4.0/24`.
+- Direct paths never use a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`): a machine doesn't offer them, and ignores them if an older peer does.
 
 Sharing a machine with another account, and access rules within one:
 
@@ -591,6 +608,7 @@ cargo build && tests/android-bridge.sh   # tcd's Android mode, with a fake app, 
 `tests/e2e-netns.sh` runs a hub and three machines in two accounts, in unprivileged user and network namespaces linked by veth pairs. It checks:
 
 - joining, and refusal of a used single-use key or a wrong TLS fingerprint;
+- addresses and routes in the hub's `--tailnet` range (`TAILNET`, default `172.31.0.0/16`), and moving the whole network to another range by restarting the hub: addresses keep their place, and routes, MagicDNS, shares, direct paths and the exit node follow;
 - ping, TCP and MagicDNS through the hub, with end-to-end sessions up both ways;
 - traffic counts in `tc status`, and in the portal with a per-peer breakdown;
 - IPv6 inside the tunnel (ping6 both ways, MagicDNS AAAA);
@@ -614,7 +632,7 @@ cargo build && tests/android-bridge.sh   # tcd's Android mode, with a fake app, 
 - the web portal on port 443 beside SSH: signing in, creating the key a machine joins with, tagging, refusing unknown host names and cross-site writes, and sign-up waiting for approval;
 - probing, with the hub on `--hide-ssh` (as for the whole run): plain SSH and an upgrade without a valid proof get the portal or a `404`, and `tc-ssh/1` is refused, on the hub and on a direct port ([tests/probe_tls.py](tests/probe_tls.py)).
 
-`HIDE_SSH=0` runs the hub without `--hide-ssh`, and `BRAVO_TCD=PATH` gives bravo another `tcd`. Together with `BIN`, they test mixed versions, for example a 0.3.0 hub, or one 0.3.0 machine among new ones.
+`HIDE_SSH=0` runs the hub without `--hide-ssh`, and `BRAVO_TCD=PATH` gives bravo another `tcd`. Together with `BIN`, they test mixed versions, for example a 0.3.0 hub, or one 0.3.0 machine among new ones. Versions before 0.5.0 need `TAILNET=100.64.0.0/10`; on another range the hub refuses an older `tcd`.
 
 ## Status
 

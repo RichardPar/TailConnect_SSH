@@ -96,7 +96,7 @@ pub struct PeerTraffic {
 pub enum ServerMsg {
     /// Registration accepted: this is who you are.
     Welcome {
-        node: Node,
+        node: Box<Node>,
         /// MagicDNS domain (`tc.internal`).
         domain: String,
         prefix_len: u8,
@@ -108,6 +108,10 @@ pub enum ServerMsg {
         /// [`crate::knock`]), hex. Machines keep it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_secret: Option<String>,
+        /// The tailnet's IPv4 range, such as `172.31.0.0/16`. Absent (older
+        /// hubs): 100.64.0.0/10. `prefix_len` is its length.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tailnet: Option<String>,
     },
     /// The full list of peers. Sent after `Welcome` and whenever it changes.
     NetMap {

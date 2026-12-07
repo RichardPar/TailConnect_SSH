@@ -123,8 +123,15 @@ async fn dial(d: Arc<Daemon>, n: Node) {
         .and_then(crate::knock::secret_for_network);
     for ep in &n.endpoints {
         // Never a tunnel address (IPv4 or IPv6): that would be a "direct"
-        // session running inside the tunnel itself.
-        if crate::machine_of(ep.ip()).is_some() || ep.ip() == std::net::IpAddr::V4(crate::MAGIC_DNS_IP) {
+        // session running inside the tunnel itself. Nor one of Tailscale's
+        // (100.64.0.0/10), which an older peer may report.
+        if crate::machine_of(ep.ip()).is_some()
+            || ep.ip() == std::net::IpAddr::V4(crate::magic_dns_ip())
+            || match ep.ip() {
+                std::net::IpAddr::V4(v4) => crate::is_cgnat(v4),
+                std::net::IpAddr::V6(v6) => crate::is_tailscale6(v6),
+            }
+        {
             continue;
         }
         // The address as the server name: no SNI is sent, as for any
