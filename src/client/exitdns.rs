@@ -87,16 +87,35 @@ async fn ask(up: SocketAddr, q: &[u8], mark: Option<u32>) -> Result<Vec<u8>> {
         // Out through the exit interface (and its kill switch) too.
         crate::transport::set_mark(&s, m);
     }
-    s.send_to(q, up).await?;
+    // UDP: a query or answer can be lost (home routers drop some), and the
+    // machine asking would wait seconds before it asks again. Send again
+    // after RESEND, and give up after ASK_TIMEOUT.
+    let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
     let mut buf = vec![0u8; 4096];
     loop {
-        let (n, from) = tokio::time::timeout(Duration::from_secs(4), s.recv_from(&mut buf)).await??;
-        // Only the server we asked, with the query's ID.
-        if from == up && n >= 2 && buf[..2] == q[..2] {
-            return Ok(buf[..n].to_vec());
+        s.send_to(q, up).await?;
+        let resend = (tokio::time::Instant::now() + RESEND).min(deadline);
+        loop {
+            match tokio::time::timeout_at(resend, s.recv_from(&mut buf)).await {
+                // Only the server we asked, with the query's ID.
+                Ok(Ok((n, from))) if from == up && n >= 2 && buf[..2] == q[..2] => {
+                    return Ok(buf[..n].to_vec());
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => break,
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("{up}: no answer");
         }
     }
 }
+
+/// How long [`ask`] waits for an answer before sending the query again.
+const RESEND: Duration = Duration::from_millis(800);
+/// How long [`ask`] tries one resolver.
+const ASK_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Queries this machine sent to its exit node's DNS forwarder, to map the
 /// answers back to MagicDNS: (client port, DNS ID) → when.
@@ -122,6 +141,35 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolver that ignores the first `drop` copies of each query.
+    async fn flaky_resolver(drop: usize) -> SocketAddr {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = s.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut seen = 0;
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = s.recv_from(&mut buf).await {
+                seen += 1;
+                if seen > drop {
+                    let _ = s.send_to(&buf[..n], from).await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn lost_queries_are_sent_again() {
+        let q = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let up = flaky_resolver(2).await;
+        let t = std::time::Instant::now();
+        assert_eq!(ask(up, &q, None).await.unwrap(), q);
+        assert!(t.elapsed() < ASK_TIMEOUT, "answered on the third try");
+        // One that never answers: given up on, not waited for forever.
+        let dead = flaky_resolver(usize::MAX).await;
+        assert!(ask(dead, &q, None).await.is_err());
+    }
 
     #[test]
     fn pending_dns_queries() {
