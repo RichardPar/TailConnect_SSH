@@ -17,9 +17,17 @@ mod exit;
 mod exitdns;
 mod localapi;
 mod netchange;
+#[cfg(unix)]
+mod netlink;
+#[cfg(unix)]
+mod nft;
+#[cfg(target_os = "linux")]
+mod resolved;
 pub mod view;
 #[cfg(windows)]
 pub mod win;
+#[cfg(windows)]
+pub mod winsys;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -977,7 +985,7 @@ impl Daemon {
             return;
         }
         *applied = Some(want.clone());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         apply_dns(&self.opts.tun_name, want.0, want.1, want.2);
         #[cfg(windows)]
         win::apply_dns(self.opts.tun_name.clone(), want.0, want.1, want.2);
@@ -1102,15 +1110,7 @@ impl Daemon {
         // IPv6: the address derived from the IPv4 one, routing the /48.
         let ip6 = crate::ip6_of(ip);
         #[cfg(unix)]
-        let v6 = match exit_cmd(&[
-            "ip",
-            "-6",
-            "addr",
-            "replace",
-            &format!("{ip6}/{}", crate::TAILNET6_PREFIX),
-            "dev",
-            &self.opts.tun_name,
-        ]) {
+        let v6 = match netlink::addr_add(&self.opts.tun_name, ip6.into(), crate::TAILNET6_PREFIX, true) {
             Ok(()) => true,
             Err(e) => {
                 warn!("no IPv6 in the tunnel: {e:#}");
@@ -1146,27 +1146,11 @@ impl Daemon {
     #[cfg(target_os = "linux")]
     fn readdress(&self, old: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> Result<bool> {
         let dev = self.opts.tun_name.as_str();
-        exit_cmd(&["ip", "-4", "addr", "flush", "dev", dev])?;
-        exit_cmd(&["ip", "-4", "addr", "add", &format!("{ip}/{prefix_len}"), "dev", dev])?;
+        netlink::addr_flush(dev, netlink::Family::V4)?;
+        netlink::addr_add(dev, ip.into(), prefix_len, false)?;
         let p6 = crate::TAILNET6_PREFIX;
-        let _ = exit_cmd(&[
-            "ip",
-            "-6",
-            "addr",
-            "del",
-            &format!("{}/{p6}", crate::ip6_of(old)),
-            "dev",
-            dev,
-        ]);
-        match exit_cmd(&[
-            "ip",
-            "-6",
-            "addr",
-            "replace",
-            &format!("{}/{p6}", crate::ip6_of(ip)),
-            "dev",
-            dev,
-        ]) {
+        let _ = netlink::addr_del(dev, crate::ip6_of(old).into(), p6);
+        match netlink::addr_add(dev, crate::ip6_of(ip).into(), p6, true) {
             Ok(()) => Ok(true),
             Err(e) => {
                 warn!("no IPv6 in the tunnel: {e:#}");
@@ -1178,35 +1162,10 @@ impl Daemon {
     #[cfg(windows)]
     fn readdress(&self, old: Ipv4Addr, ip: Ipv4Addr, prefix_len: u8) -> Result<bool> {
         let name = self.opts.tun_name.as_str();
-        let mask = Ipv4Addr::from(if prefix_len == 0 {
-            0
-        } else {
-            u32::MAX << (32 - u32::from(prefix_len))
-        });
-        win::run(
-            "netsh.exe",
-            &[
-                "interface",
-                "ipv4",
-                "set",
-                "address",
-                &format!("name={name}"),
-                "source=static",
-                &format!("address={ip}"),
-                &format!("mask={mask}"),
-            ],
-        )?;
-        let _ = win::run(
-            "netsh.exe",
-            &[
-                "interface",
-                "ipv6",
-                "delete",
-                "address",
-                &format!("interface={name}"),
-                &format!("address={}", crate::ip6_of(old)),
-            ],
-        );
+        let luid = winsys::luid(name)?;
+        winsys::delete_v4_addresses(luid)?;
+        winsys::add_address(luid, ip.into(), prefix_len)?;
+        let _ = winsys::delete_address(luid, crate::ip6_of(old).into());
         Ok(win::configure_adapter(name, crate::ip6_of(ip), crate::TAILNET6_PREFIX))
     }
 
@@ -1886,44 +1845,23 @@ fn local_endpoints(port: u16) -> Vec<SocketAddr> {
     out
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 /// Configure systemd-resolved for `tun`: MagicDNS as its server, `search`
 /// as its search domain, `routes` (and `.` with `all`) routed to it.
 fn apply_dns(tun: &str, search: String, routes: Vec<String>, all: bool) {
     let tun = tun.to_string();
-    tokio::task::spawn_blocking(move || {
-        let run = |args: &[&str]| std::process::Command::new("resolvectl").args(args).output();
-        let dns = crate::magic_dns_ip().to_string();
-        match run(&["dns", &tun, &dns]) {
-            Ok(o) if o.status.success() => {
-                let mut domains: Vec<String> = vec![search.clone()];
-                domains.extend(routes.iter().map(|z| format!("~{z}")));
-                if all {
-                    domains.push("~.".into());
-                }
-                let mut args = vec!["domain", tun.as_str()];
-                args.extend(domains.iter().map(String::as_str));
-                let _ = run(&args);
-                let _ = run(&["default-route", &tun, if all { "yes" } else { "no" }]);
-                info!("MagicDNS: {} via {dns} on {tun} (search {search})", routes.join(", "));
-            }
-            Ok(o) => warn!(
-                "MagicDNS not configured (resolvectl: {}); names still resolve with `dig @{dns}`",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-            Err(e) => warn!("MagicDNS not configured (resolvectl: {e}); names still resolve with `dig @{dns}`"),
+    tokio::spawn(async move {
+        let dns = crate::magic_dns_ip();
+        let mut domains: Vec<(String, bool)> = vec![(search.clone(), false)];
+        domains.extend(routes.iter().map(|z| (z.clone(), true)));
+        if all {
+            domains.push((".".into(), true));
+        }
+        match resolved::configure(&tun, dns.into(), &domains, all).await {
+            Ok(()) => info!("MagicDNS: {} via {dns} on {tun} (search {search})", routes.join(", ")),
+            Err(e) => warn!("MagicDNS not configured ({e:#}); names still resolve with `dig @{dns}`"),
         }
     });
-}
-
-/// Run a system command (iproute2 and the like).
-#[cfg(unix)]
-fn exit_cmd(args: &[&str]) -> Result<()> {
-    let out = std::process::Command::new(args[0]).args(&args[1..]).output()?;
-    if !out.status.success() {
-        bail!("{}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 /// A peer by short name, `name.account`, full MagicDNS name or address.

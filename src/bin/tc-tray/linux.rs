@@ -285,10 +285,66 @@ fn open_window() {
     }
 }
 
+/// A desktop notification, through the notification service's D-Bus API.
 fn notify(summary: &str, body: &str) {
-    let mut c = std::process::Command::new("notify-send");
-    c.args(["--app-name=TailConnect", "--icon=network-vpn", summary, body]);
-    let _ = spawn(c);
+    let (summary, body) = (summary.to_string(), body.to_string());
+    tokio::spawn(async move {
+        let r = async {
+            let bus = zbus::Connection::session().await?;
+            let hints: std::collections::HashMap<&str, zbus::zvariant::Value> = Default::default();
+            bus.call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "TailConnect",
+                    0u32,
+                    "network-vpn",
+                    summary.as_str(),
+                    body.as_str(),
+                    Vec::<&str>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await?;
+            zbus::Result::Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            eprintln!("tcs-tray: notification ({summary}): {e}");
+        }
+    });
+}
+
+/// Open `url` in the browser: through the desktop portal's OpenURI, or
+/// xdg-open where there's no portal.
+fn open_url(url: &str) {
+    let url = url.to_string();
+    tokio::spawn(async move {
+        let r = async {
+            let bus = zbus::Connection::session().await?;
+            let options: std::collections::HashMap<&str, zbus::zvariant::Value> = Default::default();
+            bus.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.OpenURI"),
+                "OpenURI",
+                &("", url.as_str(), options),
+            )
+            .await?;
+            zbus::Result::Ok(())
+        }
+        .await;
+        if r.is_err() {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(&url);
+            if let Err(e) = spawn(c) {
+                notify("TailConnect", &format!("can't open {url} ({e})"));
+            }
+        }
+    });
 }
 
 /// Start a program without waiting for it, reaping it when it exits.
@@ -382,9 +438,7 @@ pub async fn main() {
                 Ok(())
             }
             Action::OpenPortal(url) => {
-                let mut c = std::process::Command::new("xdg-open");
-                c.arg(url);
-                let _ = spawn(c);
+                open_url(url);
                 Ok(())
             }
         };

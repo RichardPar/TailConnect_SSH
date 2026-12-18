@@ -22,11 +22,15 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tailconnect::client::win::{FW_TUNNEL, is_elevated, powershell, ps_quote, run, run_elevated};
+use tailconnect::client::win::{FW_TUNNEL, is_elevated, run_elevated};
+use tailconnect::client::winsys;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
+    ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use super::Flags;
@@ -44,13 +48,20 @@ const FILES: &[&str] = &[
     "README.txt",
     "LICENSE-wintun.txt",
 ];
-const UNINSTALL_KEY: &str = r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TailConnect-SSH";
-const RUN_KEY: &str = r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Run";
+/// Registry keys, under HKEY_LOCAL_MACHINE.
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TailConnect-SSH";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const FW_DIRECT: &str = "TailConnect-SSH (direct paths)";
 
 fn install_dir() -> PathBuf {
     let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| OsString::from(r"C:\Program Files"));
     PathBuf::from(pf).join("TailConnect-SSH")
+}
+
+/// The app's Start menu shortcut, for every user.
+fn start_menu_link() -> PathBuf {
+    let pd = std::env::var_os("ProgramData").unwrap_or_else(|| OsString::from(r"C:\ProgramData"));
+    PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs\TailConnect-SSH.lnk")
 }
 
 fn state_dir() -> PathBuf {
@@ -170,11 +181,54 @@ fn quote_arg(a: &str) -> String {
     }
 }
 
+/// Split a command line as [`quote_arg`] joins it.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn manager(create: bool) -> Result<ServiceManager> {
+    let access = if create {
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE
+    } else {
+        ServiceManagerAccess::CONNECT
+    };
+    ServiceManager::local_computer(None::<&str>, access).context("opening the Service Control Manager")
+}
+
+fn open_service(access: ServiceAccess) -> Option<Service> {
+    manager(false).ok()?.open_service(SERVICE, access).ok()
+}
+
 /// The flags the installed service runs with now, if it's installed.
 fn current_flags() -> Option<String> {
-    let out = run("sc.exe", &["qc", SERVICE]).ok()?;
-    let line = out.lines().find(|l| l.trim_start().starts_with("BINARY_PATH_NAME"))?;
-    let path = line.split_once(':')?.1.trim();
+    let config = open_service(ServiceAccess::QUERY_CONFIG)?.query_config().ok()?;
+    let path = config.executable_path.to_string_lossy().into_owned();
     // "C:\...\tcd.exe" FLAGS service
     let rest = path.strip_prefix('"').and_then(|p| p.split_once('"')).map(|(_, r)| r)?;
     let rest = rest.trim().strip_suffix("service").unwrap_or(rest.trim()).trim();
@@ -182,35 +236,28 @@ fn current_flags() -> Option<String> {
 }
 
 fn service_exists() -> bool {
-    run("sc.exe", &["query", SERVICE]).is_ok()
+    open_service(ServiceAccess::QUERY_STATUS).is_some()
 }
 
 /// Stop the service and wait until it has.
 fn stop_service() {
-    if run("sc.exe", &["stop", SERVICE]).is_err() {
+    let Some(s) = open_service(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) else {
+        return;
+    };
+    if s.stop().is_err() {
         return;
     }
     for _ in 0..60 {
-        match run("sc.exe", &["query", SERVICE]) {
-            Ok(o) if o.contains("STOPPED") => return,
-            Err(_) => return,
-            _ => std::thread::sleep(Duration::from_millis(500)),
+        match s.query_status() {
+            Ok(st) if st.current_state != ServiceState::Stopped => std::thread::sleep(Duration::from_millis(500)),
+            _ => return,
         }
     }
 }
 
-/// Stop the app (tray) in every session, so its files can be replaced,
-/// and wait for it to be gone.
+/// Stop the app (tray) in every session, so its files can be replaced.
 fn stop_app() {
-    if run("taskkill.exe", &["/F", "/IM", APP_EXE]).is_err() {
-        return;
-    }
-    for _ in 0..20 {
-        match run("tasklist.exe", &["/FI", &format!("IMAGENAME eq {APP_EXE}"), "/NH"]) {
-            Ok(o) if o.contains(APP_EXE) => std::thread::sleep(Duration::from_millis(250)),
-            _ => return,
-        }
-    }
+    winsys::kill_processes(APP_EXE);
 }
 
 pub fn install(args: Vec<String>) -> Result<()> {
@@ -273,86 +320,77 @@ pub fn install(args: Vec<String>) -> Result<()> {
     let app = dst.join(APP_EXE);
 
     // The service.
-    let bin = format!("\"{}\" {flags} service", tcd.display()).replace("  ", " ");
-    if upgrade {
-        run("sc.exe", &["config", SERVICE, "binPath=", &bin, "start=", "auto"])?;
+    let mut launch: Vec<OsString> = split_args(&flags).into_iter().map(OsString::from).collect();
+    launch.push("service".into());
+    let info = ServiceInfo {
+        name: SERVICE.into(),
+        display_name: DISPLAY.into(),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: tcd.clone(),
+        launch_arguments: launch,
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    };
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+    let svc = if upgrade {
+        let s = manager(false)?
+            .open_service(SERVICE, access)
+            .context("opening the service")?;
+        s.change_config(&info).context("updating the service")?;
+        s
     } else {
-        run(
-            "sc.exe",
-            &[
-                "create",
-                SERVICE,
-                "binPath=",
-                &bin,
-                "start=",
-                "auto",
-                "DisplayName=",
-                DISPLAY,
-            ],
-        )?;
-    }
-    let _ = run(
-        "sc.exe",
-        &[
-            "description",
-            SERVICE,
-            "Connects this PC to its TailConnect-SSH network (SSH over TLS).",
-        ],
-    );
-    let _ = run(
-        "sc.exe",
-        &[
-            "failure",
-            SERVICE,
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/5000/restart/5000/restart/30000",
-        ],
-    );
+        manager(true)?
+            .create_service(&info, access)
+            .context("creating the service")?
+    };
+    let _ = svc.set_description("Connects this PC to its TailConnect-SSH network (SSH over TLS).");
+    let restart = |ms| ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_millis(ms),
+    };
+    let _ = svc.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart(5000), restart(5000), restart(30000)]),
+    });
 
     // PATH, firewall, Start menu, sign-in, Settings → Apps.
     let version = env!("CARGO_PKG_VERSION");
-    let script = format!(
-        r#"$dir = {dir}
-$path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-if (-not (($path -split ';') -contains $dir)) {{ [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $dir), 'Machine') }}
-Remove-NetFirewallRule -DisplayName {fw_direct} -ErrorAction SilentlyContinue
-Remove-NetFirewallRule -DisplayName {fw_tunnel} -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName {fw_direct} -Direction Inbound -Action Allow -Program {tcd} -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName {fw_tunnel} -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10','fd74:6373:7368::/48' -Profile Any | Out-Null
-if (Test-Path {app}) {{
-  $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\TailConnect-SSH.lnk'
-  $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-  $s.TargetPath = {app}; $s.WorkingDirectory = $dir; $s.Description = 'TailConnect-SSH'
-  if (Test-Path {ico}) {{ $s.IconLocation = {ico} }}
-  $s.Save()
-  New-ItemProperty -Path {run_key} -Name 'TailConnect-SSH' -Value ('"' + {app} + '" --tray') -PropertyType String -Force | Out-Null
-}}
-New-Item -Path {uninstall_key} -Force | Out-Null
-$u = {uninstall_key}
-New-ItemProperty -Path $u -Name DisplayName -Value 'TailConnect-SSH' -Force | Out-Null
-New-ItemProperty -Path $u -Name DisplayVersion -Value {version} -Force | Out-Null
-New-ItemProperty -Path $u -Name Publisher -Value 'TailConnect-SSH' -Force | Out-Null
-New-ItemProperty -Path $u -Name InstallLocation -Value $dir -Force | Out-Null
-New-ItemProperty -Path $u -Name DisplayIcon -Value $(if (Test-Path {ico}) {{ {ico} }} else {{ {tcd} }}) -Force | Out-Null
-New-ItemProperty -Path $u -Name UninstallString -Value ('"' + {tcd} + '" uninstall') -Force | Out-Null
-New-ItemProperty -Path $u -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
-New-ItemProperty -Path $u -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
-"#,
-        dir = ps_quote(&dst.to_string_lossy()),
-        tcd = ps_quote(&tcd.to_string_lossy()),
-        app = ps_quote(&app.to_string_lossy()),
-        ico = ps_quote(&dst.join("TailConnectSSH.ico").to_string_lossy()),
-        fw_direct = ps_quote(FW_DIRECT),
-        fw_tunnel = ps_quote(FW_TUNNEL),
-        run_key = ps_quote(RUN_KEY),
-        uninstall_key = ps_quote(UNINSTALL_KEY),
-        version = ps_quote(version),
-    );
-    powershell(&script).context("setting up PATH, firewall rules and shortcuts")?;
+    let ico = dst.join("TailConnectSSH.ico");
+    let dir = dst.to_string_lossy().into_owned();
+    winsys::system_path(&dir, true).context("adding the folder to PATH")?;
+    winsys::firewall_remove(FW_DIRECT)?;
+    winsys::firewall_remove(FW_TUNNEL)?;
+    winsys::firewall_allow_inbound(FW_DIRECT, Some(&tcd), None).context("the firewall rule for direct paths")?;
+    // The tunnel's addresses: tcd sets the network's own when it connects.
+    winsys::firewall_allow_inbound(FW_TUNNEL, None, Some("100.64.0.0/10,fd74:6373:7368::/48"))
+        .context("the firewall rule for the tunnel")?;
+    if app.exists() {
+        let icon = ico.exists().then_some(ico.as_path());
+        if let Err(e) = winsys::shortcut(&start_menu_link(), &app, &dst, "TailConnect-SSH", icon) {
+            println!("note: no Start menu shortcut ({e:#})");
+        }
+        winsys::Key::create(RUN_KEY)?.set_str("TailConnect-SSH", &format!("\"{}\" --tray", app.display()))?;
+    }
+    let u = winsys::Key::create(UNINSTALL_KEY)?;
+    u.set_str("DisplayName", "TailConnect-SSH")?;
+    u.set_str("DisplayVersion", version)?;
+    u.set_str("Publisher", "TailConnect-SSH")?;
+    u.set_str("InstallLocation", &dir)?;
+    u.set_str(
+        "DisplayIcon",
+        &if ico.exists() { ico.clone() } else { tcd.clone() }.to_string_lossy(),
+    )?;
+    u.set_str("UninstallString", &format!("\"{}\" uninstall", tcd.display()))?;
+    u.set_dword("NoModify", 1)?;
+    u.set_dword("NoRepair", 1)?;
+    drop(u);
 
-    run("sc.exe", &["start", SERVICE]).context("starting the service")?;
+    svc.start::<&str>(&[]).context("starting the service")?;
     println!(
         "{} the {SERVICE} service ({}).",
         if upgrade {
@@ -392,29 +430,22 @@ pub fn uninstall(purge: bool) -> Result<()> {
     if service_exists() {
         println!("Stopping and removing the {SERVICE} service...");
         stop_service();
-        run("sc.exe", &["delete", SERVICE]).context("removing the service")?;
+        open_service(ServiceAccess::DELETE)
+            .context("opening the service")?
+            .delete()
+            .context("removing the service")?;
     }
     stop_app();
     tailconnect::client::win::clear_dns();
     let dst = install_dir();
-    let script = format!(
-        r#"$dir = {dir}
-$path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-$new = (($path -split ';') | Where-Object {{ $_ -and $_ -ne $dir }}) -join ';'
-if ($new -ne $path) {{ [Environment]::SetEnvironmentVariable('Path', $new, 'Machine') }}
-Remove-NetFirewallRule -DisplayName {fw_direct} -ErrorAction SilentlyContinue
-Remove-NetFirewallRule -DisplayName {fw_tunnel} -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\TailConnect-SSH.lnk') -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path {run_key} -Name 'TailConnect-SSH' -Force -ErrorAction SilentlyContinue
-Remove-Item -Path {uninstall_key} -Recurse -Force -ErrorAction SilentlyContinue
-"#,
-        dir = ps_quote(&dst.to_string_lossy()),
-        fw_direct = ps_quote(FW_DIRECT),
-        fw_tunnel = ps_quote(FW_TUNNEL),
-        run_key = ps_quote(RUN_KEY),
-        uninstall_key = ps_quote(UNINSTALL_KEY),
-    );
-    powershell(&script).context("removing PATH, firewall rules and shortcuts")?;
+    winsys::system_path(&dst.to_string_lossy(), false).context("removing the folder from PATH")?;
+    winsys::firewall_remove(FW_DIRECT)?;
+    winsys::firewall_remove(FW_TUNNEL)?;
+    let _ = std::fs::remove_file(start_menu_link());
+    if let Ok(k) = winsys::Key::create(RUN_KEY) {
+        k.delete_value("TailConnect-SSH")?;
+    }
+    winsys::delete_tree(UNINSTALL_KEY)?;
     if purge {
         let _ = std::fs::remove_dir_all(state_dir());
     }
@@ -429,13 +460,12 @@ Remove-Item -Path {uninstall_key} -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     if dst.exists() {
-        // cmd.exe has its own quoting: pass its command line as is.
-        let cmd = format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dst.display());
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd.exe")
-            .raw_arg(&cmd)
-            .creation_flags(0x0800_0000 | 0x0000_0008) // no window, detached
-            .spawn();
+        // This running tcd.exe, and then the folder, go when Windows next
+        // starts.
+        if let Some(me) = &me {
+            winsys::delete_at_restart(me);
+        }
+        winsys::delete_at_restart(&dst);
     }
     if purge {
         println!("Removed TailConnect-SSH, with its keys and settings.");
@@ -446,4 +476,17 @@ Remove-Item -Path {uninstall_key} -Recurse -Force -ErrorAction SilentlyContinue
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_flags_round_trip() {
+        let args = ["--hostname", "my pc", "--exit-dns", "1.1.1.1,9.9.9.9", "a\"b", ""];
+        let joined = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+        assert_eq!(split_args(&joined), args);
+        assert!(split_args("").is_empty());
+    }
 }

@@ -5,9 +5,12 @@
 //!   (`accept_ra` = 1) are moved to 2 first, so the host keeps its own IPv6
 //!   addresses and routes.
 //! * An nftables table `tailconnect-ssh-exit` masquerades traffic from the
-//!   tunnel leaving by another interface.
-//! * Where a firewall's forward policy is DROP (ufw), iptables rules tagged
-//!   `tailconnect-ssh-exit` let the tunnel's traffic (and its replies) through.
+//!   tunnel leaving by another interface (made through netlink: see
+//!   [`super::nft`]). Without nftables, iptables does it.
+//! * Where a firewall's forward policy is DROP (ufw, Docker), iptables rules
+//!   tagged `tailconnect-ssh-exit` let the tunnel's traffic (and its replies)
+//!   through. Routes, rules and addresses go through rtnetlink
+//!   ([`super::netlink`]); only iptables is a program tcd runs.
 //! * A DNS forwarder on the tunnel address, port [`DNS_PORT`], resolves for
 //!   the machines using this exit node, with this machine's resolvers.
 //!
@@ -42,6 +45,8 @@
 
 use std::net::IpAddr;
 use std::process::Command;
+
+use super::netlink::{self as nl, Family, Route, Rule};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,33 +68,13 @@ const TAG: &str = "tailconnect-ssh-exit";
 
 pub use super::exitdns::{DNS_PORT, Pending, dns_forwarder, system_resolvers};
 
-/// Did running a command fail because it isn't installed?
-fn is_not_found(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
+/// Run iptables (only for firewalls that need it: see [`serve`]).
 fn run(args: &[&str]) -> Result<String> {
     let out = Command::new(args[0]).args(&args[1..]).output()?;
     if !out.status.success() {
         bail!("{}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn run_input(args: &[&str], input: &str) -> Result<()> {
-    use std::io::Write;
-    let mut child = Command::new(args[0])
-        .args(&args[1..])
-        .stdin(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child.stdin.take().expect("stdin").write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!("{}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 fn read_sysctl(path: &str) -> Option<String> {
@@ -222,28 +207,13 @@ pub fn serve(tun: &str, iface: Option<&str>) -> Result<Serving> {
             }
         }
     }
-    let _ = run(&["nft", "delete", "table", "inet", NFT_TABLE]);
-    let script = format!(
-        "table inet {NFT_TABLE} {{
-            chain postrouting {{
-                type nat hook postrouting priority srcnat; policy accept;
-                iifname \"{tun}\" oifname != \"{tun}\" masquerade
-            }}
-            chain forward {{
-                type filter hook forward priority filter; policy accept;
-                iifname \"{tun}\" accept
-                oifname \"{tun}\" ct state established,related accept
-            }}
-        }}"
-    );
     let mut iptables = Vec::new();
-    match run_input(&["nft", "-f", "-"], &script) {
+    match super::nft::add_exit_table(NFT_TABLE, tun) {
         Ok(()) => {
             // A firewall whose forward policy is DROP (ufw, Docker) would
-            // still drop it.
-            for cmd in ["iptables", "ip6tables"] {
-                let drops = run(&[cmd, "-w", "-S", "FORWARD"]).is_ok_and(|s| s.lines().any(|l| l == "-P FORWARD DROP"));
-                if !drops {
+            // still drop it: let the tunnel through its iptables chain.
+            for (cmd, family) in [("iptables", super::nft::IPV4), ("ip6tables", super::nft::IPV6)] {
+                if !forward_drops(cmd, family) {
                     continue;
                 }
                 for rule in forward_rules(tun) {
@@ -253,19 +223,16 @@ pub fn serve(tun: &str, iface: Option<&str>) -> Result<Serving> {
                 }
             }
         }
-        // No nftables here (Debian 11 and older): iptables, as its
-        // forward chain would otherwise drop, and its NAT.
-        Err(e) if is_not_found(&e) => {
-            info!("exit node: nft isn't installed; using iptables for NAT");
+        // No nftables here (older kernels, or no inet NAT before Linux
+        // 5.2): iptables, as its forward chain would otherwise drop, and
+        // its NAT.
+        Err(e) => {
+            info!("exit node: nftables NAT unavailable ({e}); using iptables");
             if let Err(e) = iptables_nat(tun, &mut iptables) {
                 remove_iptables(&iptables);
                 restore(&sysctls);
                 bail!("exit node: setting up NAT (iptables): {e:#}");
             }
-        }
-        Err(e) => {
-            restore(&sysctls);
-            bail!("exit node: setting up NAT (nft): {e}");
         }
     }
     let dns = CancellationToken::new();
@@ -307,112 +274,52 @@ pub fn serve(tun: &str, iface: Option<&str>) -> Result<Serving> {
 /// The policy rules sending forwarded traffic (and the DNS forwarder's) to
 /// the exit interface's table, with the kill switch's unreachable default.
 fn iface_rules(tun: &str) -> Result<()> {
-    let table = EXIT_TABLE.to_string();
-    let mark = format!("{EXIT_MARK:#x}");
-    for f in ["-4", "-6"] {
+    for f in Family::BOTH {
         for p in [5260, 5261, 5262] {
-            while run(&["ip", f, "rule", "del", "pref", &p.to_string()]).is_ok() {}
+            nl::rule_del_all(f, p);
         }
-        let _ = run(&["ip", f, "route", "flush", "table", &table]);
-        let def = if f == "-4" { "0.0.0.0/0" } else { "::/0" };
-        run(&[
-            "ip",
-            f,
-            "route",
-            "replace",
-            "unreachable",
-            def,
-            "metric",
-            "4000",
-            "table",
-            &table,
-        ])?;
-        run(&[
-            "ip",
-            f,
-            "rule",
-            "add",
-            "iif",
-            tun,
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "1",
-            "pref",
-            "5260",
-        ])?;
-        run(&["ip", f, "rule", "add", "iif", tun, "lookup", &table, "pref", "5261"])?;
-        run(&[
-            "ip", f, "rule", "add", "fwmark", &mark, "lookup", &table, "pref", "5262",
-        ])?;
+        let _ = nl::route_flush(f, EXIT_TABLE);
+        nl::route_replace(&Route {
+            unreachable: true,
+            metric: Some(4000),
+            ..Route::default(f, EXIT_TABLE)
+        })?;
+        nl::rule_add(&Rule {
+            iif: Some(tun),
+            suppress_prefixlength: Some(1),
+            ..Rule::new(f, 5260, nl::MAIN)
+        })?;
+        nl::rule_add(&Rule {
+            iif: Some(tun),
+            ..Rule::new(f, 5261, EXIT_TABLE)
+        })?;
+        nl::rule_add(&Rule {
+            fwmark: Some(EXIT_MARK),
+            ..Rule::new(f, 5262, EXIT_TABLE)
+        })?;
     }
     Ok(())
-}
-
-/// Is the interface present, up and with a link? (Asked with `ip link`,
-/// which, unlike /sys, always answers for tcd's own network namespace.)
-fn iface_up(i: &str) -> bool {
-    run(&["ip", "-o", "link", "show", "dev", i]).is_ok_and(|l| link_up(&l))
-}
-
-/// From `ip -o link` output: flags include UP and LOWER_UP.
-fn link_up(line: &str) -> bool {
-    let flags = line.split('<').nth(1).and_then(|r| r.split('>').next()).unwrap_or("");
-    let f: Vec<&str> = flags.split(',').collect();
-    f.contains(&"UP") && f.contains(&"LOWER_UP")
-}
-
-/// The gateway of the interface's widest route in the main table, if any:
-/// `default via G dev i`, or OpenVPN's `0.0.0.0/1 via G dev i`.
-fn iface_gateway(f: &str, i: &str) -> Option<String> {
-    widest_gateway(&run(&["ip", f, "route", "show", "table", "main", "dev", i]).ok()?)
-}
-
-/// The gateway of the widest route with one in `ip route show` output.
-fn widest_gateway(routes: &str) -> Option<String> {
-    let mut best: Option<(u8, String)> = None;
-    for l in routes.lines() {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        let Some(pos) = w.iter().position(|x| *x == "via") else {
-            continue;
-        };
-        let Some(gw) = w.get(pos + 1) else { continue };
-        let len = match w[0] {
-            "default" => 0,
-            p => p.split('/').nth(1).and_then(|l| l.parse().ok()).unwrap_or(128),
-        };
-        if best.as_ref().is_none_or(|(b, _)| len < *b) {
-            best = Some((len, gw.to_string()));
-        }
-    }
-    best.map(|(_, g)| g)
-}
-
-/// Does the interface have a global IPv6 address?
-fn iface_has_v6(i: &str) -> bool {
-    run(&["ip", "-6", "addr", "show", "dev", i, "scope", "global"]).is_ok_and(|s| s.contains("inet6"))
 }
 
 /// Keep the default route out of the exit interface while it's up, and
 /// report when it isn't (the kill switch then blocks forwarded traffic).
 async fn watch_iface(i: String, problem: Arc<std::sync::RwLock<Option<String>>>, cancel: CancellationToken) {
-    let table = EXIT_TABLE.to_string();
     let mut last: Option<Option<String>> = None;
     loop {
-        let now = if iface_up(&i) {
-            for f in ["-4", "-6"] {
-                if f == "-6" && !iface_has_v6(&i) {
-                    let _ = run(&["ip", "-6", "route", "del", "default", "dev", &i, "table", &table]);
+        let now = if nl::link_up(&i) {
+            for f in Family::BOTH {
+                if f == Family::V6 && !nl::has_global_v6(&i) {
+                    let _ = nl::route_del_default(f, &i, EXIT_TABLE);
                     continue;
                 }
-                let mut args = vec!["ip", f, "route", "replace", "default"];
-                let gw = iface_gateway(f, &i);
-                if let Some(g) = &gw {
-                    args.extend(["via", g.as_str()]);
-                }
-                args.extend(["dev", i.as_str(), "metric", "0", "table", table.as_str()]);
-                if let Err(e) = run(&args) {
-                    debug!("exit interface route: {e}");
+                let r = Route {
+                    gateway: nl::gateway_of(f, &i),
+                    dev: Some(&i),
+                    metric: Some(0),
+                    ..Route::default(f, EXIT_TABLE)
+                };
+                if let Err(e) = nl::route_replace(&r) {
+                    debug!("exit interface route: {e:#}");
                 }
             }
             None
@@ -446,14 +353,13 @@ fn restore(sysctls: &[(String, String)]) {
 /// Undo [`serve`].
 pub fn unserve(s: Serving) {
     s.dns.cancel();
-    let table = EXIT_TABLE.to_string();
-    for f in ["-4", "-6"] {
+    for f in Family::BOTH {
         for p in [5260, 5261, 5262] {
-            while run(&["ip", f, "rule", "del", "pref", &p.to_string()]).is_ok() {}
+            nl::rule_del_all(f, p);
         }
-        let _ = run(&["ip", f, "route", "flush", "table", &table]);
+        let _ = nl::route_flush(f, EXIT_TABLE);
     }
-    let _ = run(&["nft", "delete", "table", "inet", NFT_TABLE]);
+    let _ = super::nft::delete_table(NFT_TABLE);
     remove_iptables(&s.iptables);
     restore(&s.sysctls);
     info!("exit node: stopped forwarding");
@@ -465,61 +371,75 @@ pub fn unserve(s: Serving) {
 /// hub's addresses, stay on the real network through tcd's socket mark.)
 pub fn route_via(tun: &str, v6: bool, _keep: &[IpAddr]) -> Result<()> {
     unroute();
-    let mark = format!("{MARK:#x}");
-    let table = TABLE.to_string();
-    let families: &[&str] = if v6 { &["-4", "-6"] } else { &["-4"] };
-    for f in families {
-        let def = if *f == "-4" { "0.0.0.0/0" } else { "::/0" };
-        run(&["ip", f, "route", "replace", def, "dev", tun, "table", &table])?;
-        run(&[
-            "ip", f, "rule", "add", "fwmark", &mark, "lookup", "main", "pref", "5270",
-        ])?;
-        run(&[
-            "ip",
-            f,
-            "rule",
-            "add",
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "0",
-            "pref",
-            "5271",
-        ])?;
+    let families: &[Family] = if v6 { &Family::BOTH } else { &[Family::V4] };
+    for &f in families {
+        nl::route_replace(&Route {
+            dev: Some(tun),
+            ..Route::default(f, TABLE)
+        })?;
+        nl::rule_add(&Rule {
+            fwmark: Some(MARK),
+            ..Rule::new(f, 5270, nl::MAIN)
+        })?;
+        nl::rule_add(&Rule {
+            suppress_prefixlength: Some(0),
+            ..Rule::new(f, 5271, nl::MAIN)
+        })?;
         // Not for tcd's own connections: one main can't route (a peer's
         // address on a network this machine isn't on) fails, rather than
         // falling through into the tunnel and running inside it.
-        run(&[
-            "ip", f, "rule", "add", "not", "fwmark", &mark, "lookup", &table, "pref", "5272",
-        ])?;
+        nl::rule_add(&Rule {
+            fwmark: Some(MARK),
+            invert: true,
+            ..Rule::new(f, 5272, TABLE)
+        })?;
     }
     Ok(())
 }
 
 /// Undo [`route_via`] (and leftovers from a crash).
 pub fn unroute() {
-    let table = TABLE.to_string();
-    for f in ["-4", "-6"] {
+    for f in Family::BOTH {
         for p in PREFS {
-            // A rule may have been added more than once.
-            for _ in 0..8 {
-                if run(&["ip", f, "rule", "del", "pref", &p.to_string()]).is_err() {
-                    break;
-                }
-            }
+            nl::rule_del_all(f, p);
         }
-        let _ = run(&["ip", f, "route", "flush", "table", &table]);
-        let _ = run(&["ip", f, "route", "flush", "table", &EXIT_TABLE.to_string()]);
+        let _ = nl::route_flush(f, TABLE);
+        let _ = nl::route_flush(f, EXIT_TABLE);
     }
+}
+
+/// Does `cmd`'s FORWARD chain drop by default? Asked of nftables (where
+/// iptables-nft keeps it); iptables itself only for the legacy backend.
+fn forward_drops(cmd: &str, family: u8) -> bool {
+    if super::nft::forward_drops(family).unwrap_or(false) {
+        return true;
+    }
+    legacy_iptables(family)
+        && run(&[cmd, "-w", "-S", "FORWARD"]).is_ok_and(|s| s.lines().any(|l| l == "-P FORWARD DROP"))
+}
+
+/// Are legacy (x_tables) iptables tables in use, which nftables can't see?
+fn legacy_iptables(family: u8) -> bool {
+    let p = if family == super::nft::IPV6 {
+        "/proc/net/ip6_tables_names"
+    } else {
+        "/proc/net/ip_tables_names"
+    };
+    std::fs::read_to_string(p).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// Remove everything a previous tcd may have left behind.
 pub fn cleanup() {
     unroute();
-    if run(&["nft", "delete", "table", "inet", NFT_TABLE]).is_ok() {
+    if super::nft::delete_table(NFT_TABLE).is_ok() {
         info!("exit node: removed a leftover NAT table");
     }
-    for cmd in ["iptables", "ip6tables"] {
+    for (cmd, family) in [("iptables", super::nft::IPV4), ("ip6tables", super::nft::IPV6)] {
+        // Only when a tagged rule may be there: iptables-nft's rules are
+        // visible to nftables, legacy ones aren't.
+        if !super::nft::rules_mention(family, TAG).unwrap_or(false) && !legacy_iptables(family) {
+            continue;
+        }
         for (table, chain) in [("filter", "FORWARD"), ("nat", "POSTROUTING")] {
             let Ok(rules) = run(&[cmd, "-w", "-t", table, "-S", chain]) else {
                 continue;
@@ -577,28 +497,5 @@ mod tests {
                 "ACCEPT"
             ]
         );
-    }
-
-    #[test]
-    fn link_state() {
-        assert!(link_up(
-            "5: tun0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UNKNOWN"
-        ));
-        assert!(!link_up(
-            "5: tun0: <POINTOPOINT,MULTICAST,NOARP> mtu 1500 qdisc noop state DOWN"
-        ));
-        assert!(!link_up(
-            "7: vpn0@if3: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 state LOWERLAYERDOWN"
-        ));
-    }
-
-    #[test]
-    fn exit_interface_gateway() {
-        let openvpn = "0.0.0.0/1 via 10.8.0.1 metric 50\n10.8.0.0/24 proto kernel scope link src 10.8.0.6\n128.0.0.0/1 via 10.8.0.1";
-        assert_eq!(widest_gateway(openvpn).as_deref(), Some("10.8.0.1"));
-        let eth = "default via 192.168.2.1 proto dhcp metric 100\n192.168.2.0/24 proto kernel scope link";
-        assert_eq!(widest_gateway(eth).as_deref(), Some("192.168.2.1"));
-        // Point-to-point (wg0, tun0 without via): straight out of the device.
-        assert_eq!(widest_gateway("10.0.0.0/24 proto kernel scope link src 10.0.0.2"), None);
     }
 }

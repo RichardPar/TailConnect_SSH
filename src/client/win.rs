@@ -1,23 +1,23 @@
 //! Windows system plumbing for tcd: the Wintun adapter's settings, MagicDNS
 //! through NRPT rules, and the state folder's permissions.
 //!
-//! MagicDNS: an NRPT rule per zone (`.richard.tc.internal`, …) sends those
-//! names to 100.100.100.100, which tcd answers inside the tunnel; other
-//! names resolve as before. With an exit node in use, a rule for `.` sends
-//! every name there. The adapter's connection-specific suffix is this
-//! machine's zone, so short names (`laptop`) work. The rules are tagged with
-//! a comment and removed when the tunnel goes down and when tcd starts.
+//! MagicDNS: one NRPT rule, tagged with a comment, sends the zones
+//! (`.richard.tc.internal`, …) to MagicDNS, which tcd answers inside the
+//! tunnel; other names resolve as before. With an exit node in use it
+//! also lists `.`, every name. The rule is written where
+//! `Add-DnsClientNrptRule` keeps local rules (see [`super::winsys`]). The
+//! adapter's connection-specific suffix is this machine's zone, so short
+//! names (`laptop`) work. The rule is removed when the tunnel goes down
+//! and when tcd starts.
 
 use std::net::Ipv6Addr;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 
-/// No console window for the commands tcd runs.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use super::winsys;
+
 /// The comment on tcd's NRPT rules.
 const NRPT_TAG: &str = "TailConnect-SSH";
 
@@ -33,60 +33,11 @@ pub fn wintun_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("wintun.dll"))
 }
 
-/// Run a program, failing with its output if it fails.
-pub fn run(program: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
-    if !out.status.success() {
-        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if msg.is_empty() {
-            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        bail!("{program} {}: {msg}", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Run a PowerShell script (passed encoded, so nothing needs quoting).
-pub fn powershell(script: &str) -> Result<String> {
-    let script = format!("$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n{script}");
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &crate::base64(&utf16),
-        ],
-    )
-}
-
-/// A PowerShell single-quoted string.
-pub fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 /// Limit `dir` (tcd's state: keys, settings) to SYSTEM and Administrators.
 /// ProgramData's own permissions would let every user read it.
 pub fn restrict_dir(dir: &Path) {
-    let d = dir.to_string_lossy();
-    if let Err(e) = run(
-        "icacls.exe",
-        &[
-            &d,
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "/q",
-        ],
-    ) {
-        warn!("restricting {d}: {e:#}");
+    if let Err(e) = winsys::restrict_dir(dir) {
+        warn!("restricting {}: {e:#}", dir.display());
     }
 }
 
@@ -99,35 +50,24 @@ pub const FW_TUNNEL: &str = "TailConnect-SSH (tunnel)";
 
 pub fn configure_adapter(name: &str, ip6: Ipv6Addr, prefix: u8) -> bool {
     // The rule names the tailnet's addresses, which the hub chooses.
-    let script = format!(
-        "Set-NetFirewallRule -DisplayName {rule} -LocalAddress {v4},{v6} -ErrorAction SilentlyContinue",
-        rule = ps_quote(FW_TUNNEL),
-        v4 = ps_quote(&crate::tailnet().to_string()),
-        v6 = ps_quote(&format!("{}/{}", crate::TAILNET6, crate::TAILNET6_PREFIX)),
-    );
-    if let Err(e) = powershell(&script) {
+    let addrs = format!("{},{}/{}", crate::tailnet(), crate::TAILNET6, crate::TAILNET6_PREFIX);
+    if let Err(e) = winsys::firewall_set_local_addresses(FW_TUNNEL, &addrs) {
         warn!("firewall: the tunnel's rule: {e:#}");
     }
-    let iface = format!("interface={name}");
-    for fam in ["ipv4", "ipv6"] {
-        if let Err(e) = run("netsh.exe", &["interface", fam, "set", "interface", &iface, "metric=5"]) {
-            warn!("{name}: setting the {fam} metric: {e:#}");
+    let luid = match winsys::luid(name) {
+        Ok(l) => l,
+        Err(e) => {
+            warn!("{e:#}");
+            return false;
+        }
+    };
+    for v6 in [false, true] {
+        if let Err(e) = winsys::set_metric(luid, v6, 5) {
+            warn!("{name}: the {} metric: {e:#}", if v6 { "IPv6" } else { "IPv4" });
         }
     }
-    match run(
-        "netsh.exe",
-        &[
-            "interface",
-            "ipv6",
-            "add",
-            "address",
-            &iface,
-            &format!("address={ip6}/{prefix}"),
-            "store=active",
-        ],
-    ) {
-        Ok(_) => true,
-        Err(e) if e.to_string().contains("already exists") || e.to_string().contains("Object already") => true,
+    match winsys::add_address(luid, ip6.into(), prefix) {
+        Ok(()) => true,
         Err(e) => {
             warn!("no IPv6 in the tunnel: {e:#}");
             false
@@ -136,8 +76,8 @@ pub fn configure_adapter(name: &str, ip6: Ipv6Addr, prefix: u8) -> bool {
 }
 
 /// Point Windows at MagicDNS for `zones` (all names with `all`), with
-/// `search` as the adapter's DNS suffix.
-pub fn apply_dns(adapter: String, search: String, zones: Vec<String>, all: bool) {
+/// `search` as the adapter's DNS suffix and MagicDNS as its DNS server.
+pub fn apply_dns(_adapter: String, search: String, zones: Vec<String>, all: bool) {
     tokio::task::spawn_blocking(move || {
         let mut namespaces: Vec<String> = std::iter::once(&search)
             .chain(zones.iter())
@@ -147,41 +87,24 @@ pub fn apply_dns(adapter: String, search: String, zones: Vec<String>, all: bool)
             namespaces.push(".".into());
         }
         namespaces.dedup();
-        let list = namespaces.iter().map(|n| ps_quote(n)).collect::<Vec<_>>().join(",");
-        let script = format!(
-            "Get-DnsClientNrptRule | Where-Object Comment -eq {tag} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}\n\
-             foreach ($n in @({list})) {{ Add-DnsClientNrptRule -Namespace $n -NameServers {dns} -Comment {tag} | Out-Null }}\n\
-             Set-DnsClient -InterfaceAlias {adapter} -ConnectionSpecificSuffix {search} -RegisterThisConnectionsAddress $false\n\
-             Clear-DnsClientCache",
-            tag = ps_quote(NRPT_TAG),
-            dns = ps_quote(&crate::magic_dns_ip().to_string()),
-            adapter = ps_quote(&adapter),
-            search = ps_quote(&search),
-        );
-        match powershell(&script) {
-            Ok(_) => info!(
-                "MagicDNS: {} via {} (suffix {search})",
-                namespaces.join(", "),
-                crate::magic_dns_ip()
-            ),
-            Err(e) => warn!(
-                "MagicDNS not configured ({e:#}); names still resolve with `nslookup NAME {}`",
-                crate::magic_dns_ip()
-            ),
+        let dns = crate::magic_dns_ip();
+        let r = winsys::set_nrpt(NRPT_TAG, &namespaces, &dns.to_string())
+            .and_then(|()| winsys::set_adapter_dns(ADAPTER_GUID, &search, &dns.to_string()));
+        match r {
+            Ok(()) => info!("MagicDNS: {} via {dns} (suffix {search})", namespaces.join(", ")),
+            Err(e) => warn!("MagicDNS not configured ({e:#}); names still resolve with `nslookup NAME {dns}`"),
         }
     });
 }
 
-/// Remove tcd's NRPT rules (the tunnel is down, or tcd is starting).
+/// Remove tcd's NRPT rules and the adapter's DNS server (the tunnel is
+/// down, or tcd is starting).
 pub fn clear_dns() {
-    let script = format!(
-        "Get-DnsClientNrptRule | Where-Object Comment -eq {tag} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}\n\
-         Clear-DnsClientCache",
-        tag = ps_quote(NRPT_TAG)
-    );
-    if let Err(e) = powershell(&script) {
+    if let Err(e) = winsys::clear_nrpt(NRPT_TAG) {
         warn!("removing MagicDNS rules: {e:#}");
     }
+    // The adapter may not exist yet (tcd is starting).
+    let _ = winsys::set_adapter_dns(ADAPTER_GUID, "", "");
 }
 
 /// Is this process running elevated (an administrator past UAC, or SYSTEM)?

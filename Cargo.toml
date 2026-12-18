@@ -1,6 +1,6 @@
 [package]
 name = "tailconnect"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 
 [dependencies]
@@ -41,6 +41,9 @@ x509-parser = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.7"
+# systemd-resolved (MagicDNS) and desktop notifications over D-Bus: the
+# same zbus as ksni, on tokio.
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
@@ -56,6 +59,19 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Console",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+] }
+# COM (Windows Firewall rules, shortcuts): the same windows crate as the app's.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_UI_Shell",
 ] }
 # The Windows app (tc-win, shipped as TailConnectSSH.exe): --features wingui.
 eframe = { version = "0.37.0", optional = true, default-features = false, features = ["glow", "default_fonts"] }
