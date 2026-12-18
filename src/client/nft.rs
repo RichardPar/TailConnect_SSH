@@ -209,13 +209,17 @@ fn batch(ops: Vec<(u16, u16, u8, Vec<Vec<u8>>)>) -> io::Result<()> {
     }
     buf.extend(msg(NFNL_MSG_BATCH_END, 0, n + 1, 0, NFNL_SUBSYS_NFTABLES, &[]));
     s.send(&buf)?;
-    // An acknowledgement for each; the first error stops it.
+    // An acknowledgement for each; the first error stops it. An error for
+    // the batch itself (seq 0: a kernel without nf_tables) ends it too,
+    // instead of waiting for acknowledgements that won't come.
     let mut acked = 0;
     while acked < n {
         for r in s.recv()? {
-            if r.ty == NLMSG_ERROR && (1..=n).contains(&r.seq) {
+            if r.ty == NLMSG_ERROR {
                 nl_error(&r.data)?;
-                acked += 1;
+                if (1..=n).contains(&r.seq) {
+                    acked += 1;
+                }
             }
         }
     }
